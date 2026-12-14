@@ -437,7 +437,7 @@ func ThreadView(c *ui.Context, p theme.Palette, s *state.AppState, agentW float3
 						case "user":
 							ui.Column(c).MaxWidthPercent(86).AlignSelf(ui.End).Gap(4).Children(func() {
 								if len(msg.Contexts) > 0 {
-									renderImageAttachmentStrip(c, p, s, msg.Contexts, 74, true, nil)
+									renderImageAttachmentStrip(c, p, s, msg.Contexts, 86, true, nil)
 									hasNonImg := false
 									for _, ctx := range msg.Contexts {
 										if ctx.Kind != "img" || ctx.ImagePath == "" {
@@ -1489,38 +1489,8 @@ func NewThreadView(c *ui.Context, p theme.Palette, s *state.AppState, agentW flo
 					Composer(c, p, s, true, agentW)
 				})
 
-				// Generic bilingual starter prompts (no mock project data)
-				suggestions := []struct{ icon, text string }{
-					{"book-open", i18n.L("梳理当前项目的目录结构与核心模块", "Explain the repository structure and core modules")},
-					{"flask-conical", i18n.L("为当前打开的文件补充单元测试", "Write unit tests for the currently open file")},
-					{"git-pull-request", i18n.L("审查当前分支未提交的改动并列出风险点", "Review uncommitted changes on the current branch")},
-					{"bug", i18n.L("帮我定位并修复最近一次测试失败原因", "Investigate and fix the latest test failure")},
-				}
-				// Clean 1-column starter prompt list (zero text overlap at any panel width)
-				ui.Column(c).FillWidth().Gap(7).Children(func() {
-					for _, sg := range suggestions {
-						item := sg
-						cardPadX := float32(12)
-						if ultraCompact {
-							cardPadX = 9
-						}
-						card := ui.ButtonBase(c).FillWidth().Padding(9, cardPadX).Radius(10).
-							Border(1, p.Line).AlignItems(ui.Center).Gap(9).Clip().Cursor(ui.CursorPointer).Label(item.text)
-						fg := p.Tx2
-						if card.Hovered() {
-							card.Background(p.BgHover)
-							fg = p.Tx
-						}
-						card.Children(func() {
-							widgets.Icon(c, item.icon, 14.5, p.Tx3)
-							ui.Text(c, item.text).FontSize(12.5).TextColor(fg).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-						})
-						if card.Clicked() {
-							s.DraftText = item.text
-							s.ComposerFocus = true
-						}
-					}
-				})
+				// Project- & file-aware 2x2 starter conversation suggestions
+				renderStarterSuggestionGrid(c, p, s, compact, ultraCompact)
 
 				// Workflow quick-launch pills (only when user has workflows)
 				if len(s.Workflows) > 0 {
@@ -1581,9 +1551,10 @@ func Composer(c *ui.Context, p theme.Palette, s *state.AppState, isNew bool, age
 	compWrap.Children(func() {
 		c.Key("cmp-root")
 		ui.Column(c).FillWidth().MaxWidth(780).Children(func() {
-			// On active thread (bottom-pinned), render suggestion popup ABOVE the composer card.
+			// On active thread (bottom-pinned), render slash/@/# popup or contextual follow-up suggestions ABOVE the composer card.
 			if !isNew {
 				renderSuggestBar(c, p, s, cardInnerW, false)
+				renderThreadSuggestionsBar(c, p, s, s.ActiveThread())
 			}
 
 			// Accent-tinted border when a non-default mode (Plan / Ask / Read-only / Full) is active
@@ -1598,13 +1569,16 @@ func Composer(c *ui.Context, p theme.Palette, s *state.AppState, isNew bool, age
 				cardBorder = p.Red.Alpha(0.55)
 			}
 
-			// One-shot clipboard image paste triggered from '+' menu
+			// One-shot clipboard image paste triggered from '+' menu or unfocused Cmd+V
 			svc := c.Services()
 			if s.PendingClipboardImagePaste {
 				s.PendingClipboardImagePaste = false
 				if !tryPasteClipboardImage(svc, s, "") {
 					s.Toast("info", i18n.L("剪贴板中未检测到图片", "No image found in clipboard"))
 				}
+			} else if s.PendingSilentClipboardImagePaste {
+				s.PendingSilentClipboardImagePaste = false
+				_ = tryPasteClipboardImage(svc, s, "")
 			}
 
 			// Main rounded composer card (explicit stable key prevents focus loss when suggest bar mounts/unmounts!)
@@ -1655,7 +1629,7 @@ func Composer(c *ui.Context, p theme.Palette, s *state.AppState, isNew bool, age
 
 				// Attached Image Thumbnails & Context Chips Row (.cmp-ctx)
 				if len(s.DraftCtx) > 0 {
-					renderImageAttachmentStrip(c, p, s, s.DraftCtx, 58, false, func(idx int) {
+					renderImageAttachmentStrip(c, p, s, s.DraftCtx, 68, false, func(idx int) {
 						if idx >= 0 && idx < len(s.DraftCtx) {
 							s.DraftCtx = append(s.DraftCtx[:idx], s.DraftCtx[idx+1:]...)
 							s.ComposerFocus = true
@@ -1802,8 +1776,16 @@ func Composer(c *ui.Context, p theme.Palette, s *state.AppState, isNew bool, age
 				c.Key("cmp-toolbar")
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(3).Children(func() {
 					// Attach (+)
-					if widgets.IconBtn(c, p, "plus", i18n.L("添加上下文附件 (@ 文件 / # 资源)", "Attach context (@ files / # IDE)"), 26, p.Tx2, false).Clicked() {
+					if widgets.IconBtn(c, p, "plus", i18n.L("添加图片与上下文附件 (@ 文件 / # 资源)", "Attach images & context (@ files / # IDE)"), 26, p.Tx2, false).Clicked() {
 						s.OpenAttachMenu()
+					}
+					// Direct Image Picker button (multi-select local images; collapses into '+' menu on ultra-narrow panes)
+					if !ultraCompact {
+						imgBtn := widgets.IconBtn(c, p, "image", i18n.L("选择图片", "Select Images"), 26, p.Tx2, false)
+						widgets.AttachTooltip(c, p, imgBtn, i18n.L("选择本地图片（支持多选，也可 ⌘V 粘贴或拖拽）", "Select local image(s) — or ⌘V paste / drag-drop"))
+						if imgBtn.Clicked() {
+							s.ChooseAndAttachImageFile()
+						}
 					}
 
 					// Separated Agent (CLI / Provider) selector pill + Model selector pill

@@ -111,7 +111,29 @@ func imagePreviewModal(c *ui.Context, p theme.Palette, s *state.AppState) {
 		}
 		body.Children(func() {
 			if bmp := loadPreviewBitmap(cur.ImagePath); bmp != nil {
-				ui.Image(c, bmp).Fill().Fit(ui.Contain)
+				maxW := mw - 48
+				maxH := mh - 76
+				srcW := float32(cur.Width)
+				srcH := float32(cur.Height)
+				if srcW <= 0 || srcH <= 0 {
+					srcW, srcH = maxW, maxH
+				}
+				scale := maxW / srcW
+				if sh := maxH / srcH; sh < scale {
+					scale = sh
+				}
+				if scale > 2.5 {
+					scale = 2.5
+				}
+				dispW := srcW * scale
+				dispH := srcH * scale
+				if dispW < 48 {
+					dispW = 48
+				}
+				if dispH < 48 {
+					dispH = 48
+				}
+				ui.Image(c, bmp).Size(dispW, dispH).Fit(ui.Contain)
 			} else {
 				ui.Column(c).Center().Gap(8).Children(func() {
 					widgets.Icon(c, "image", 32, p.Tx3)

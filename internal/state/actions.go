@@ -102,8 +102,16 @@ func (s *AppState) OpenAttachMenu() {
 	if ws != nil && ws.IDE != nil && ws.IDE.ActiveFile != "" {
 		curFile = ws.IDE.ActiveFile
 	}
-	s.ContextMenuTitle = "附加 IDE 上下文"
+	s.ContextMenuX, s.ContextMenuY, s.ContextMenuAnchored = s.PointerX, s.PointerY, s.PointerValid
+	s.ContextMenuTitle = "附加图片与上下文"
 	s.ContextMenuItems = []ContextMenuItem{
+		{Icon: "image", Label: "选择本地图片…", Hint: "多选", Accent: true, OnClick: func() {
+			s.ChooseAndAttachImageFile()
+		}},
+		{Icon: "clipboard", Label: "粘贴剪贴板图片", Kbd: "⌘V", OnClick: func() {
+			s.PendingClipboardImagePaste = true
+		}},
+		{Sep: true},
 		{Icon: "file-code", Label: "当前文件", Hint: filepath.Base(curFile), OnClick: func() {
 			s.AddContext(agent.ContextRef{Kind: "file", Label: curFile})
 		}},
@@ -124,12 +132,6 @@ func (s *AppState) OpenAttachMenu() {
 		}},
 		{Icon: "server", Label: "SSH 远程主机", Hint: "prod-api-01", OnClick: func() {
 			s.AddContext(agent.ContextRef{Kind: "ssh", Label: "prod-api-01"})
-		}},
-		{Icon: "clipboard", Label: "粘贴剪贴板图片", Hint: "⌘V", OnClick: func() {
-			s.PendingClipboardImagePaste = true
-		}},
-		{Icon: "image", Label: "选择本地图片…", OnClick: func() {
-			s.ChooseAndAttachImageFile()
 		}},
 	}
 	s.Modal = ModalContextMenu

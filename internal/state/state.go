@@ -1001,7 +1001,9 @@ type AppState struct {
 	SuggestIdx           int
 	SuggestDismissedText       string             // keeps Esc-dismissed popup closed until DraftText changes
 	ComposerFocus              bool               // request focus return to composer textarea on next frame
-	PendingClipboardImagePaste bool               // triggers one-shot clipboard image paste from '+' attach menu
+	PendingClipboardImagePaste       bool
+	PendingSilentClipboardImagePaste bool
+	ChatSuggestDismissedKey          string               // triggers one-shot clipboard image paste from '+' attach menu
 	ImagePreviewList           []agent.ContextRef // image attachments shown in full-screen ModalImagePreview
 	ImagePreviewIdx            int                // active image index in ModalImagePreview
 
@@ -1130,6 +1132,7 @@ type AppState struct {
 	CloneError          string
 	PickDirectory       func(title, defaultPath string, onPicked func(dir string))
 	PickFile            func(title, defaultPath string, onPicked func(path string))
+	PickImages          func(title, defaultPath string, onPicked func(paths []string))
 	RunOnUI             func(fn func())
 
 	// Debug tool state

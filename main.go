@@ -87,6 +87,29 @@ func main() {
 				})
 			}()
 		}
+		omniApp.State.PickImages = func(title, defaultPath string, onPicked func(paths []string)) {
+			go func() {
+				paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+					Parent:      win,
+					Title:       title,
+					DefaultPath: defaultPath,
+					Directory:   false,
+					Multiple:    true,
+					Filters: []mygo.FileFilter{
+						{
+							Name:       "Images",
+							Extensions: []string{"png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif", "tiff", "tif"},
+						},
+					},
+				})
+				if err != nil || len(paths) == 0 {
+					return
+				}
+				win.Update(func() {
+					onPicked(paths)
+				})
+			}()
+		}
 	})
 
 	if err := mygo.App.Run(); err != nil {

@@ -397,6 +397,9 @@ func (a *App) handleShortcuts(root ui.Element) {
 			s.StopThread(th.ID)
 		}
 	}
+	if s.Modal == state.ModalNone && (s.View == "thread" || s.View == "newthread") && root.Shortcut(ui.Cmd, ui.KeyV) {
+		s.PendingSilentClipboardImagePaste = true
+	}
 	if s.Modal == state.ModalNone && s.ComputerUse != nil && s.ComputerUse.Status().Active && root.Shortcut(0, ui.KeyEscape) {
 		s.EmergencyStopComputerUse()
 	} else if s.Modal == state.ModalNone && s.IsVoiceActive() && root.Shortcut(0, ui.KeyEscape) {

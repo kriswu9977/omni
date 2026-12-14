@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"net"
@@ -5670,5 +5671,140 @@ func TestComposerVoiceDictationConversationAndSettings(t *testing.T) {
 	tt.Frame()
 	if a.State.IsVoiceActive() {
 		t.Fatalf("expected Esc to exit voice conversation mode, status=%+v", a.State.Voice.Status())
+	}
+}
+
+func TestChatDialogSuggestionsAndMultiImagePicker(t *testing.T) {
+	t.Setenv("OMNI_HOME", t.TempDir())
+
+	a := NewSeeded()
+	a.State.SetIDEHidden(true)
+	a.State.View = "newthread"
+	a.State.DraftText = ""
+
+	tt := ui.NewTester(a.View, 1440, 900)
+	tt.Frame()
+
+	// 1. Welcome screen renders project-aware starter suggestions in 2x2 grid
+	if !tt.HasText("对话建议") || !tt.HasText("梳理 order-service 的目录结构与核心模块") {
+		t.Fatalf("expected project-aware starter suggestions on NewThreadView, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("梳理 order-service 的目录结构与核心模块"); err != nil {
+		t.Fatalf("click starter suggestion card failed: %v", err)
+	}
+	if !strings.Contains(a.State.DraftText, "order-service") {
+		t.Fatalf("expected DraftText populated with project-aware prompt, got %q", a.State.DraftText)
+	}
+
+	// 2. Active Thread dialog shows contextual follow-up suggestions above Composer
+	th := a.State.ActiveThread()
+	if th == nil {
+		t.Fatal("missing active thread")
+	}
+	th.Status = "done"
+	th.Messages = []state.ThreadMessage{
+		{ID: "u1", Role: "user", Text: "修复精度问题"},
+		{
+			ID: "a1", Role: "agent", Provider: a.State.ActiveProv, Model: a.State.ActiveModel,
+			Blocks: []state.MessageBlock{
+				{Kind: "text", Text: "已修改退款计算逻辑。"},
+				{Kind: "changes", ChangeFiles: []state.ChangeFileRef{{Path: "calc.go", Added: 5, Removed: 2}}},
+			},
+		},
+	}
+	a.State.View = "thread"
+	a.State.DraftText = ""
+	tt.Frame()
+
+	if !tt.HasText("对话建议") || !tt.HasText("审查本次改动") || !tt.HasText("补充单元测试") {
+		t.Fatalf("expected contextual follow-up suggestion pills in active ThreadView, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("建议 审查本次改动"); err != nil {
+		t.Fatalf("click follow-up suggestion pill failed: %v", err)
+	}
+	if !strings.Contains(a.State.DraftText, "审查刚才修改的所有文件") {
+		t.Fatalf("expected DraftText populated by follow-up suggestion, got %q", a.State.DraftText)
+	}
+
+	// Clearing DraftText restores suggestions; dismiss button hides for current turn
+	a.State.DraftText = ""
+	tt.Frame()
+	if err := tt.Click("隐藏对话建议"); err != nil {
+		t.Fatalf("click hide suggestions failed: %v", err)
+	}
+	if tt.HasText("审查本次改动") {
+		t.Fatalf("expected follow-up suggestions hidden after dismiss")
+	}
+
+	// 3. Direct toolbar Image Picker button ("选择图片") supports multi-select (.png + .jpg) & Lightbox navigation
+	tmpDir := t.TempDir()
+	pngPath := filepath.Join(tmpDir, "shot1.png")
+	jpgPath := filepath.Join(tmpDir, "photo2.jpg")
+	makeImg := func(w, h int) *image.RGBA {
+		im := image.NewRGBA(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				im.Set(x, y, color.RGBA{R: 50, G: 130, B: 220, A: 255})
+			}
+		}
+		return im
+	}
+	var b1 bytes.Buffer
+	_ = png.Encode(&b1, makeImg(40, 30))
+	if err := os.WriteFile(pngPath, b1.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var b2 bytes.Buffer
+	_ = jpeg.Encode(&b2, makeImg(48, 36), &jpeg.Options{Quality: 90})
+	if err := os.WriteFile(jpgPath, b2.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a.State.PickImages = func(_ string, _ string, onPicked func([]string)) {
+		onPicked([]string{pngPath, jpgPath})
+	}
+	if err := tt.Click("选择图片"); err != nil {
+		t.Fatalf("click toolbar image picker button failed: %v", err)
+	}
+	tt.Frame()
+	if len(a.State.DraftCtx) != 2 {
+		t.Fatalf("expected 2 images attached via multi-select picker, got %+v", a.State.DraftCtx)
+	}
+	if err := tt.Click("预览图片 shot1.png"); err != nil {
+		t.Fatalf("click first thumbnail failed: %v", err)
+	}
+	if a.State.Modal != state.ModalImagePreview || !tt.HasText("1 / 2") || !tt.HasText("40 × 30") {
+		t.Fatalf("expected Lightbox showing 1 / 2 and 40 × 30, modal=%q texts=%v", a.State.Modal, tt.Texts())
+	}
+	a.State.CloseImagePreview()
+	a.State.DraftCtx = nil
+	tt.Frame()
+
+	// 4. Finder-style clipboard (FileList + generic 8x8 TIFF/PNG icon) attaches the REAL 40x30 image file!
+	var iconBuf bytes.Buffer
+	_ = png.Encode(&iconBuf, makeImg(8, 8))
+	finderData := transfer.New(transfer.NewItem(
+		transfer.Bytes(transfer.FileList, []byte(pngPath)),
+		transfer.Bytes(transfer.PNG, iconBuf.Bytes()),
+	))
+	if n := a.State.AttachClipboardData(finderData); n != 1 {
+		t.Fatalf("expected 1 image attached from Finder FileList, got %d", n)
+	}
+	if a.State.DraftCtx[0].Width != 40 || a.State.DraftCtx[0].Height != 30 {
+		t.Fatalf("expected real 40x30 file instead of 8x8 Finder icon, got %+v", a.State.DraftCtx[0])
+	}
+
+	// 5. Raw image/jpeg clipboard format (non-PNG MIME) pastes cleanly via Cmd+V!
+	a.State.DraftCtx = nil
+	tt.SetClipboardData(transfer.New(transfer.NewItem(
+		transfer.Bytes(transfer.Format("image/jpeg"), b2.Bytes()),
+	)))
+	if err := tt.Click("Agent 输入框"); err != nil {
+		t.Fatalf("focus composer failed: %v", err)
+	}
+	tt.Key(ui.Cmd, ui.KeyV)
+	tt.Frame()
+	if len(a.State.DraftCtx) != 1 || a.State.DraftCtx[0].Width != 48 || a.State.DraftCtx[0].Height != 36 {
+		t.Fatalf("expected 48x36 JPEG clipboard image pasted cleanly, got %+v", a.State.DraftCtx)
 	}
 }
