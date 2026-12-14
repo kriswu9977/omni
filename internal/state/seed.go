@@ -134,6 +134,8 @@ func NewSeedState() *AppState {
 		WfZoom:               0.90,
 		WfSelectedEdge:       -1,
 		WfSnapGrid:           true,
+		WfPaletteOpen:        true,
+		WfInspectorOpen:      true,
 		ExtTab:               "skills",
 		ExtSelID:             "golang.go",
 		ActiveRunID:          "rc_test_partial",

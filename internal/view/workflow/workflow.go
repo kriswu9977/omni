@@ -146,6 +146,7 @@ func View(c *ui.Context, p theme.Palette, s *state.AppState) {
 					}
 					s.Toast("ok", i18n.L("已发布工作流「", "Published workflow ")+wf.Name+i18n.L("」", ""))
 				}
+				s.SaveWorkflows()
 			}
 			widgets.AttachTooltip(c, p, pubBtn, i18n.L("点击切换草稿 / 已发布状态", "Toggle Draft / Published"))
 
@@ -175,6 +176,16 @@ func View(c *ui.Context, p theme.Palette, s *state.AppState) {
 
 			widgets.VSep(c, p, 16)
 
+			// Left Node Palette & Right Inspector panel collapse/expand toggles
+			if widgets.IconBtn(c, p, "panel-left", i18n.L("展开/收起节点面板", "Toggle Node Palette"), 26, p.Tx2, s.WfPaletteOpen).Clicked() {
+				s.WfPaletteOpen = !s.WfPaletteOpen
+			}
+			if widgets.IconBtn(c, p, "panel-right", i18n.L("展开/收起配置面板", "Toggle Inspector Panel"), 26, p.Tx2, s.WfInspectorOpen).Clicked() {
+				s.WfInspectorOpen = !s.WfInspectorOpen
+			}
+
+			widgets.VSep(c, p, 16)
+
 			// Schedule linkage quick button
 			schedTip := i18n.L("为当前工作流创建定时调度任务", "Schedule this workflow via Cron")
 			if len(linkedAutos) > 0 {
@@ -200,10 +211,12 @@ func View(c *ui.Context, p theme.Palette, s *state.AppState) {
 			}
 		})
 
-		// 3-Column Body: Palette | Interactive Canvas (+ Log) | Rich Inspector
+		// 3-Column Body: Collapsible Palette | Interactive Canvas (+ Log) | Collapsible Rich Inspector
 		ui.Row(c).Grow(1).FillWidth().AlignItems(ui.Stretch).Children(func() {
-			// Left Node Palette (180px)
-			renderPalette(c, p, s, wf)
+			// Left Node Palette (180px, collapsible)
+			if s.WfPaletteOpen {
+				renderPalette(c, p, s, wf)
+			}
 
 			// Center Canvas + Collapsible Log Drawer
 			ui.Column(c).Grow(1).MinWidth(0).FillHeight().Children(func() {
@@ -268,11 +281,13 @@ func View(c *ui.Context, p theme.Palette, s *state.AppState) {
 				}
 			})
 
-			// Right Inspector (312px)
-			ui.Scroll(c).Width(312).FillHeight().Background(p.BgSide).
-				BorderWidth(0, 0, 0, 1).BorderColor(p.Line).Padding(14).Shrink(0).Children(func() {
-				renderInspector(c, p, s, wf)
-			})
+			// Right Inspector (312px, collapsible)
+			if s.WfInspectorOpen {
+				ui.Scroll(c).Width(312).FillHeight().Background(p.BgSide).
+					BorderWidth(0, 0, 0, 1).BorderColor(p.Line).Padding(14).Shrink(0).Children(func() {
+					renderInspector(c, p, s, wf)
+				})
+			}
 		})
 	})
 
@@ -285,7 +300,12 @@ func renderPalette(c *ui.Context, p theme.Palette, s *state.AppState, wf *workfl
 	ui.Scroll(c).Width(180).FillHeight().Background(p.BgSide).
 		BorderWidth(0, 1, 0, 0).BorderColor(p.Line).Padding(8).Shrink(0).Children(func() {
 		ui.Column(c).FillWidth().Gap(8).Children(func() {
-			ui.Text(c, i18n.L("点击添加节点到画布", "Click to Add Node")).FontSize(11).TextColor(p.Tx3).Padding(0, 4)
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Padding(0, 2, 0, 4).Children(func() {
+				ui.Text(c, i18n.L("点击添加节点到画布", "Click to Add Node")).FontSize(11).TextColor(p.Tx3).SingleLine().Grow(1)
+				if widgets.IconBtn(c, p, "chevron-left", i18n.L("收起节点面板", "Collapse Node Palette"), 20, p.Tx3, false).Clicked() {
+					s.WfPaletteOpen = false
+				}
+			})
 			groups := []struct {
 				title string
 				col   ui.Color
@@ -946,6 +966,9 @@ func renderInspector(c *ui.Context, p theme.Palette, s *state.AppState, wf *work
 				s.DeleteWorkflowNode(wf, sel.ID)
 				return
 			}
+			if widgets.IconBtn(c, p, "chevron-right", i18n.L("收起配置面板", "Collapse Inspector Panel"), 22, p.Tx3, false).Clicked() {
+				s.WfInspectorOpen = false
+			}
 		})
 
 		// Node Name
@@ -1236,6 +1259,9 @@ func renderEdgeInspector(c *ui.Context, p theme.Palette, s *state.AppState, wf *
 				s.WfSelectedEdge = -1
 				return
 			}
+			if widgets.IconBtn(c, p, "chevron-right", i18n.L("收起配置面板", "Collapse Inspector Panel"), 22, p.Tx3, false).Clicked() {
+				s.WfInspectorOpen = false
+			}
 		})
 
 		ui.Row(c).FillWidth().Padding(8, 10).Radius(8).Background(p.BgCard).Border(1, p.Line).AlignItems(ui.Center).Gap(6).Children(func() {
@@ -1284,11 +1310,35 @@ func renderEdgeInspector(c *ui.Context, p theme.Palette, s *state.AppState, wf *
 }
 
 func renderWorkflowInspector(c *ui.Context, p theme.Palette, s *state.AppState, wf *workflow.Workflow) {
-	ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Children(func() {
 		ui.Text(c, i18n.L("工作流配置", "Workflow Settings")).FontSize(13.5).FontWeight(600).TextColor(p.Tx).Grow(1)
 		if widgets.IconBtn(c, p, "trash-2", i18n.L("删除当前工作流", "Delete Workflow"), 24, p.Red, false).Clicked() {
 			s.DeleteWorkflow(wf.ID)
 			return
+		}
+		if widgets.IconBtn(c, p, "chevron-right", i18n.L("收起配置面板", "Collapse Inspector Panel"), 22, p.Tx3, false).Clicked() {
+			s.WfInspectorOpen = false
+		}
+	})
+
+	// Scope selector: current project vs all projects (controls visibility on New Thread screen once published)
+	curScope := "global"
+	if wf.ProjectID != "" {
+		curScope = "project"
+	}
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+		ui.Text(c, i18n.L("适用项目", "Scope")).FontSize(11.5).TextColor(p.Tx3).Grow(1)
+		nextScope := widgets.Segmented(c, p, curScope, 24, []widgets.SegItem{
+			{ID: "project", Label: i18n.L("当前项目", "Project")},
+			{ID: "global", Label: i18n.L("全局", "Global")},
+		}, false)
+		if nextScope != curScope {
+			if nextScope == "project" {
+				wf.ProjectID = s.ProjectID
+			} else {
+				wf.ProjectID = ""
+			}
+			s.SaveWorkflows()
 		}
 	})
 

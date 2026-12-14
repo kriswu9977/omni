@@ -5685,35 +5685,54 @@ func TestChatDialogSuggestionsAndMultiImagePicker(t *testing.T) {
 	tt := ui.NewTester(a.View, 1440, 900)
 	tt.Frame()
 
-	// 1. Welcome screen renders project-aware starter suggestions in 2x2 grid
-	if !tt.HasText("对话建议") || !tt.HasText("梳理 order-service 的目录结构与核心模块") {
-		t.Fatalf("expected project-aware starter suggestions on NewThreadView, texts=%v", tt.Texts())
+	// 1. Welcome screen hides starter suggestions AND hides draft/other-project workflows
+	for _, wf := range a.State.Workflows {
+		wf.Published = false
 	}
-	if err := tt.Click("梳理 order-service 的目录结构与核心模块"); err != nil {
-		t.Fatalf("click starter suggestion card failed: %v", err)
+	tt.Frame()
+	if tt.HasText("对话建议") {
+		t.Fatalf("expected NO starter suggestions on NewThreadView before first conversation turn, texts=%v", tt.Texts())
 	}
-	if !strings.Contains(a.State.DraftText, "order-service") {
-		t.Fatalf("expected DraftText populated with project-aware prompt, got %q", a.State.DraftText)
+	if tt.HasText("或交给工作流：") {
+		t.Fatalf("expected unpublished draft workflows hidden on NewThreadView, texts=%v", tt.Texts())
+	}
+	// Publishing a workflow for a DIFFERENT project still keeps it hidden on active project
+	if len(a.State.Workflows) > 0 {
+		a.State.Workflows[0].Published = true
+		a.State.Workflows[0].ProjectID = "other-project-id"
+		tt.Frame()
+		if tt.HasText("或交给工作流：") {
+			t.Fatalf("expected workflows scoped to another project hidden on NewThreadView")
+		}
+		// Binding to active project shows it cleanly
+		a.State.Workflows[0].ProjectID = a.State.ProjectID
+		tt.Frame()
+		if !tt.HasText("或交给工作流：") {
+			t.Fatalf("expected published workflow for active project visible on NewThreadView")
+		}
 	}
 
-	// 2. Active Thread dialog shows contextual follow-up suggestions above Composer
+	// 2. Active Thread dialog shows NO suggestions before first Agent reply, then shows contextual follow-up suggestions after turn 1
 	th := a.State.ActiveThread()
 	if th == nil {
 		t.Fatal("missing active thread")
 	}
 	th.Status = "done"
-	th.Messages = []state.ThreadMessage{
-		{ID: "u1", Role: "user", Text: "修复精度问题"},
-		{
-			ID: "a1", Role: "agent", Provider: a.State.ActiveProv, Model: a.State.ActiveModel,
-			Blocks: []state.MessageBlock{
-				{Kind: "text", Text: "已修改退款计算逻辑。"},
-				{Kind: "changes", ChangeFiles: []state.ChangeFileRef{{Path: "calc.go", Added: 5, Removed: 2}}},
-			},
-		},
-	}
+	th.Messages = []state.ThreadMessage{{ID: "u1", Role: "user", Text: "修复精度问题"}}
 	a.State.View = "thread"
 	a.State.DraftText = ""
+	tt.Frame()
+	if tt.HasText("对话建议") {
+		t.Fatalf("expected NO follow-up suggestions before Agent completes turn 1, texts=%v", tt.Texts())
+	}
+
+	th.Messages = append(th.Messages, state.ThreadMessage{
+		ID: "a1", Role: "agent", Provider: a.State.ActiveProv, Model: a.State.ActiveModel,
+		Blocks: []state.MessageBlock{
+			{Kind: "text", Text: "已修改退款计算逻辑。"},
+			{Kind: "changes", ChangeFiles: []state.ChangeFileRef{{Path: "calc.go", Added: 5, Removed: 2}}},
+		},
+	})
 	tt.Frame()
 
 	if !tt.HasText("对话建议") || !tt.HasText("审查本次改动") || !tt.HasText("补充单元测试") {
@@ -5806,5 +5825,53 @@ func TestChatDialogSuggestionsAndMultiImagePicker(t *testing.T) {
 	tt.Frame()
 	if len(a.State.DraftCtx) != 1 || a.State.DraftCtx[0].Width != 48 || a.State.DraftCtx[0].Height != 36 {
 		t.Fatalf("expected 48x36 JPEG clipboard image pasted cleanly, got %+v", a.State.DraftCtx)
+	}
+}
+
+func TestWorkflowEditorSidePanelCollapseExpand(t *testing.T) {
+	a := NewSeeded()
+	a.State.SetIDEHidden(true)
+	a.State.View = "workflows"
+	a.State.WfShowHub = false
+	a.State.WfSelectedID = ""
+	a.State.WfSelectedEdge = -1
+
+	tt := ui.NewTester(a.View, 1440, 900)
+	tt.Frame()
+
+	// Both panels open by default
+	if !a.State.WfPaletteOpen || !a.State.WfInspectorOpen {
+		t.Fatalf("expected workflow palette and inspector open by default")
+	}
+	if !tt.HasText("点击添加节点到画布") || !tt.HasText("工作流配置") {
+		t.Fatalf("expected left palette and right inspector visible, texts=%v", tt.Texts())
+	}
+
+	// Collapse left palette via in-panel button, re-expand via toolbar toggle
+	if err := tt.Click("收起节点面板"); err != nil {
+		t.Fatalf("click collapse palette button failed: %v", err)
+	}
+	if a.State.WfPaletteOpen || tt.HasText("点击添加节点到画布") {
+		t.Fatalf("expected left palette collapsed")
+	}
+	if err := tt.Click("展开/收起节点面板"); err != nil {
+		t.Fatalf("click toolbar toggle palette failed: %v", err)
+	}
+	if !a.State.WfPaletteOpen || !tt.HasText("点击添加节点到画布") {
+		t.Fatalf("expected left palette re-expanded")
+	}
+
+	// Collapse right inspector via in-panel button, re-expand via toolbar toggle
+	if err := tt.Click("收起配置面板"); err != nil {
+		t.Fatalf("click collapse inspector button failed: %v", err)
+	}
+	if a.State.WfInspectorOpen || tt.HasText("工作流配置") {
+		t.Fatalf("expected right inspector collapsed")
+	}
+	if err := tt.Click("展开/收起配置面板"); err != nil {
+		t.Fatalf("click toolbar toggle inspector failed: %v", err)
+	}
+	if !a.State.WfInspectorOpen || !tt.HasText("工作流配置") {
+		t.Fatalf("expected right inspector re-expanded")
 	}
 }

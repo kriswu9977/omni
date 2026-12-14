@@ -691,6 +691,7 @@ func (s *AppState) CreateWorkflow(template string) *workflow.Workflow {
 		effort = "高"
 	}
 	wf := workflow.InstantiateTemplate(template, id, prov, model, effort)
+	wf.ProjectID = s.ProjectID
 	if template == "blank" || template == "" {
 		wf.Name = fmt.Sprintf(i18n.L("工作流 %d", "Workflow %d"), len(s.Workflows)+1)
 	} else {

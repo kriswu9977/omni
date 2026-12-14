@@ -242,9 +242,23 @@ func renderStarterSuggestionGrid(c *ui.Context, p theme.Palette, s *state.AppSta
 	})
 }
 
-// renderThreadSuggestionsBar renders sleek clickable follow-up suggestion chips above the Composer in active threads.
+// renderThreadSuggestionsBar renders sleek clickable follow-up suggestion chips above the Composer
+// ONLY after at least one full conversation turn (user prompt + Agent reply) has completed.
 func renderThreadSuggestionsBar(c *ui.Context, p theme.Palette, s *state.AppState, th *state.Thread) {
 	if th == nil || th.Status == "running" || th.Status == "approval" || strings.TrimSpace(s.DraftText) != "" || s.SuggestOpen != "" {
+		return
+	}
+	hasUser := false
+	hasAgent := false
+	for i := range th.Messages {
+		switch th.Messages[i].Role {
+		case "user":
+			hasUser = true
+		case "agent":
+			hasAgent = true
+		}
+	}
+	if !hasUser || !hasAgent {
 		return
 	}
 	turnKey := fmt.Sprintf("%s:%d:%s", th.ID, len(th.Messages), th.Status)

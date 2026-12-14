@@ -22,6 +22,7 @@ import (
 	"omni/internal/view/icons"
 	"omni/internal/view/theme"
 	"omni/internal/view/widgets"
+	"omni/internal/workflow"
 	"omni/internal/workspace"
 )
 
@@ -1489,14 +1490,21 @@ func NewThreadView(c *ui.Context, p theme.Palette, s *state.AppState, agentW flo
 					Composer(c, p, s, true, agentW)
 				})
 
-				// Project- & file-aware 2x2 starter conversation suggestions
-				renderStarterSuggestionGrid(c, p, s, compact, ultraCompact)
-
-				// Workflow quick-launch pills (only when user has workflows)
-				if len(s.Workflows) > 0 {
+				// Workflow quick-launch pills: only shown when user has published workflow(s) for this project (or global published)
+				var activeWorkflows []*workflow.Workflow
+				for _, wf := range s.Workflows {
+					if wf == nil || !wf.Published {
+						continue
+					}
+					if wf.ProjectID != "" && wf.ProjectID != s.ProjectID {
+						continue
+					}
+					activeWorkflows = append(activeWorkflows, wf)
+				}
+				if len(activeWorkflows) > 0 {
 					ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Justify(ui.Center).Margin(4, 0, 0, 0).Children(func() {
 						ui.Text(c, i18n.L("或交给工作流：", "Or launch a workflow:")).FontSize(12).TextColor(p.Tx3)
-						for _, wf := range s.Workflows {
+						for _, wf := range activeWorkflows {
 							w := wf
 							if widgets.Pill(c, p, "workflow", w.Name, false).Clicked() {
 								s.AddContext(agent.ContextRef{Kind: "wf", Label: w.Name})

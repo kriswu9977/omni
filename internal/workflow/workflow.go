@@ -56,6 +56,7 @@ type Edge struct {
 // Workflow is serializable to .omni/workflows/*.yaml (§4.19).
 type Workflow struct {
 	ID        string   `yaml:"id" json:"id"`
+	ProjectID string   `yaml:"projectId,omitempty" json:"projectId,omitempty"` // "" = global; non-empty = bound to a specific project
 	Name      string   `yaml:"name" json:"name"`
 	Desc      string   `yaml:"desc,omitempty" json:"desc,omitempty"`
 	Category  string   `yaml:"category,omitempty" json:"category,omitempty"` // "aigc" | "dev" | "research"

@@ -134,6 +134,8 @@ func NewCleanState() *AppState {
 		WfZoom:            1.0,
 		WfSelectedEdge:    -1,
 		WfSnapGrid:        true,
+		WfPaletteOpen:     true,
+		WfInspectorOpen:   true,
 		ExtTab:             "market",
 		MarketInstallScope: "全局",
 		RunCfgTab:         "cfg",

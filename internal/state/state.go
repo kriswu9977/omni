@@ -1342,7 +1342,9 @@ type AppState struct {
 	WfZoom          float32
 	WfPanX          float32
 	WfPanY          float32
-	WfLogOpen        bool
+	WfPaletteOpen   bool
+	WfInspectorOpen bool
+	WfLogOpen       bool
 	WfLogs           []string
 	WfRunning        bool
 	WfLastRunDir     string
