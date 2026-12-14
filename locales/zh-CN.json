@@ -1,0 +1,20 @@
+{
+  "app.name": "Omni",
+  "app.tagline": "Agent 优先的桌面 IDE",
+  "nav.newThread": "新建线程",
+  "nav.automations": "自动化",
+  "nav.workflows": "工作流",
+  "nav.extensions": "技能与扩展",
+  "nav.projects": "项目",
+  "nav.settings": "设置",
+  "title.search": "搜索文件、符号、操作与 Agent 线程",
+  "tool.editor": "项目",
+  "tool.changes": "变更",
+  "tool.git": "Git",
+  "tool.debug": "调试",
+  "tool.database": "数据库",
+  "tool.ssh": "SSH",
+  "tool.http": "HTTP 客户端",
+  "tool.find": "查找",
+  "tool.terminal": "终端"
+}

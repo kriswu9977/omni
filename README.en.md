@@ -1,36 +1,45 @@
-# omni
+# Omni
 
-#### Description
-{**When you're done, you can delete the content in this README and update the file with details for others getting started with your repository**}
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Go](https://img.shields.io/badge/Go-1.27+-00ADD8.svg)](go.mod)
 
-#### Software Architecture
-Software architecture description
+**Omni** is an **Agent-first native desktop IDE** written in pure Go (`CGO_ENABLED=0`) and powered by `mygo` native GPU (Metal) rendering — zero WebView, fast startup, and responsive UI.
 
-#### Installation
+[中文文档](README.md)
 
-1.  xxxx
-2.  xxxx
-3.  xxxx
+## Highlights
 
-#### Instructions
+- **Unified Multi-Agent & Provider Hub**: Built-in support for Antigravity CLI, Claude Code, Codex, Qwen Code, GLM, Kimi, and custom OpenAI/Anthropic-compatible API gateways with auto-detection, one-click install/update, decoupled Agent/Model selection, subagent dispatch, and cross-turn context continuity.
+- **Visual DAG Workflows & Scheduled Automations**: Interactive drag-and-drop canvas with parallel fan-out, bounded retry loops, human checkpoints, Cron scheduling, run history, and on-disk Markdown/media artifacts. Includes presets such as **AI Short Drama Production**, capable of rendering real 9:16 keyframes, multi-voice TTS + ducked stereo BGM + SRT subtitles, and hardware H.264+AAC MP4 output natively on macOS.
+- **Computer Use**: Native desktop observation & control with inline screenshot previews and permission gating.
+- **Modular Native IDE Toolset**:
+  - File tree (exclude filters, Java package views) & code editor (syntax highlighting, completion, IDEA/GoLand-style navigation & Usages)
+  - Multi-repo Git changes, commit log, branch management, and Diff viewer
+  - Run/Debug tool windows, project-level SDK manager, inline Terminal, Database console, HTTP client, SSH/SFTP
+  - Optional lightweight mode (disable heavy IDE modules while keeping file viewer & Git)
 
-1.  xxxx
-2.  xxxx
-3.  xxxx
+## Requirements
 
-#### Contribution
+- **macOS** (Metal GPU & AVFoundation)
+- **Go 1.27+** (`CGO_ENABLED=0`)
 
-1.  Fork the repository
-2.  Create Feat_xxx branch
-3.  Commit your code
-4.  Create Pull Request
+## Quick Start
 
+```bash
+git clone https://gitee.com/krisewu9977/omni.git
+cd omni
 
-#### Gitee Feature
+CGO_ENABLED=0 go build -o omni .
+./omni
+```
 
-1.  You can use Readme\_XXX.md to support different languages, such as Readme\_en.md, Readme\_zh.md
-2.  Gitee blog [blog.gitee.com](https://blog.gitee.com)
-3.  Explore open source project [https://gitee.com/explore](https://gitee.com/explore)
-4.  The most valuable open source project [GVP](https://gitee.com/gvp)
-5.  The manual of Gitee [https://gitee.com/help](https://gitee.com/help)
-6.  The most popular members  [https://gitee.com/gitee-stars/](https://gitee.com/gitee-stars/)
+### Run Checks & Tests
+
+```bash
+CGO_ENABLED=0 go vet ./...
+CGO_ENABLED=0 go test ./internal/...
+```
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).

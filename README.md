@@ -1,39 +1,73 @@
-# omni
+# Omni
 
-#### 介绍
-{**以下是 Gitee 平台说明，您可以替换此简介**
-Gitee 是 OSCHINA 推出的基于 Git 的代码托管平台（同时支持 SVN）。专为开发者提供稳定、高效、安全的云端软件开发协作平台
-无论是个人、团队、或是企业，都能够用 Gitee 实现代码托管、项目管理、协作开发。企业项目请看 [https://gitee.com/enterprises](https://gitee.com/enterprises)}
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Go](https://img.shields.io/badge/Go-1.27+-00ADD8.svg)](go.mod)
 
-#### 软件架构
-软件架构说明
+**Omni** 是一款以 **Agent 为核心（Agent-first）** 的原生桌面端 IDE，使用 Go（`CGO_ENABLED=0`）与 `mygo` 原生 GPU（Metal）界面引擎构建，零 WebView、轻快流畅。
 
+[English README](README.en.md)
 
-#### 安装教程
+## 核心特性
 
-1.  xxxx
-2.  xxxx
-3.  xxxx
+- **多 Agent & 模型统一接入**：原生支持 Antigravity CLI、Claude Code、Codex、Qwen Code、GLM、Kimi 等 CLI Agent 及自定义 API 网关，支持自动检测、一键安装/更新、独立切换 Agent 与模型、子代理（Subagent）分发及多轮上下文连贯。
+- **可视化工作流（DAG）与自动化**：支持节点拖拽编排、并行执行、受限返修循环、人工审批、定时任务（Cron）联动及单次/复用会话历史记录；内置「AI 短剧全流程制作」等模板，可在 macOS 上零外部依赖生成 9:16 关键帧、多角色配音/BGM/字幕与真实 H.264+AAC MP4 成片。
+- **桌面自动化（Computer Use）**：内置原生屏幕感知与桌面操作控制，支持任务中实时截图预览与权限审批。
+- **原生 IDE 工具体系（可按需开关）**：
+  - 文件目录树（支持排除规则、Java 包折叠/平铺、定位文件）与代码编辑器（语法高亮、语法补全、IDEA/GoLand 风格符号跳转与 Usages 面板）
+  - Git 多仓库变更分组、提交历史、分支管理与 Diff 审查
+  - Run / Debug 工具窗口、多语言 SDK 管理、内联终端、数据库客户端（DataGrip 风格）、HTTP 客户端、SSH/SFTP
+  - 支持在设置中关闭重型 IDE 模块，仅保留目录树、文件内容查看与 Git
 
-#### 使用说明
+## 环境要求
 
-1.  xxxx
-2.  xxxx
-3.  xxxx
+- **macOS**（Apple Silicon / Intel，支持 Metal GPU 与 AVFoundation）
+- **Go 1.27+**（`CGO_ENABLED=0`）
 
-#### 参与贡献
+## 快速开始
 
-1.  Fork 本仓库
-2.  新建 Feat_xxx 分支
-3.  提交代码
-4.  新建 Pull Request
+```bash
+# 克隆仓库
+git clone https://gitee.com/krisewu9977/omni.git
+cd omni
 
+# 编译运行
+CGO_ENABLED=0 go build -o omni .
+./omni
+```
 
-#### 特技
+### 运行测试
 
-1.  使用 Readme\_XXX.md 来支持不同的语言，例如 Readme\_en.md, Readme\_zh.md
-2.  Gitee 官方博客 [blog.gitee.com](https://blog.gitee.com)
-3.  你可以 [https://gitee.com/explore](https://gitee.com/explore) 这个地址来了解 Gitee 上的优秀开源项目
-4.  [GVP](https://gitee.com/gvp) 全称是 Gitee 最有价值开源项目，是综合评定出的优秀开源项目
-5.  Gitee 官方提供的使用手册 [https://gitee.com/help](https://gitee.com/help)
-6.  Gitee 封面人物是一档用来展示 Gitee 会员风采的栏目 [https://gitee.com/gitee-stars/](https://gitee.com/gitee-stars/)
+```bash
+CGO_ENABLED=0 go vet ./...
+CGO_ENABLED=0 go test ./internal/...
+```
+
+## 目录结构
+
+```text
+.
+├── main.go                 # 应用入口
+├── mygo.json               # 窗口与原生应用元数据
+├── internal/
+│   ├── agent/              # CLI / API Agent 驱动、子代理调度与上下文协议
+│   ├── app/                # 主应用装配与端到端 UI 测试
+│   ├── computeruse/        # 桌面屏幕感知与控制
+│   ├── db/                 # 数据库连接与查询执行
+│   ├── editorx/            # 代码高亮与补全引擎
+│   ├── gitx/               # Git 多仓库操作与历史解析
+│   ├── httpc/              # HTTP 客户端与环境变量
+│   ├── media/              # 短剧分镜、多角色 TTS/BGM 与原生 MP4 合成引擎
+│   ├── nav/                # 代码符号索引、跳转与 Usages
+│   ├── runcfg/             # 运行与调试配置检测
+│   ├── ssh/                # SSH / SFTP 客户端
+│   ├── state/              # 全局状态、工作流运行时与持久化
+│   ├── view/               # 原生 GPU UI 视图层（Shell/Thread/Workflow/Tools/Settings）
+│   └── workflow/           # DAG 工作流引擎与预置模板
+├── locales/                # 中英文国际化文案
+├── docs/                   # 技术设计文档
+└── prototype/              # PRD 与交互原型
+```
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。

@@ -1,0 +1,20 @@
+{
+  "app.name": "Omni",
+  "app.tagline": "Agent-first Desktop IDE",
+  "nav.newThread": "New Thread",
+  "nav.automations": "Automations",
+  "nav.workflows": "Workflows",
+  "nav.extensions": "Skills & Extensions",
+  "nav.projects": "Projects",
+  "nav.settings": "Settings",
+  "title.search": "Search files, symbols, actions and Agent threads",
+  "tool.editor": "Project",
+  "tool.changes": "Changes",
+  "tool.git": "Git",
+  "tool.debug": "Debug",
+  "tool.database": "Database",
+  "tool.ssh": "SSH",
+  "tool.http": "HTTP Client",
+  "tool.find": "Find",
+  "tool.terminal": "Terminal"
+}

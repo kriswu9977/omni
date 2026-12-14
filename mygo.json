@@ -1,0 +1,16 @@
+{
+  "name": "Omni",
+  "identifier": "dev.omni.ide",
+  "version": "0.1.0",
+  "description": "Omni — Agent-first Native Desktop IDE",
+  "window": {
+    "title": "Omni",
+    "width": 1440,
+    "height": 900,
+    "minWidth": 1000,
+    "minHeight": 545
+  },
+  "deepLinks": [
+    "omni"
+  ]
+}
