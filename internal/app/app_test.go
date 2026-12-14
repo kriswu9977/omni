@@ -17,10 +17,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
@@ -35,6 +37,7 @@ import (
 	"omni/internal/view/dock"
 	"omni/internal/view/jsonview"
 	"omni/internal/view/theme"
+	"omni/internal/voice"
 	"omni/internal/workspace"
 )
 
@@ -1855,12 +1858,15 @@ func TestIconButtonsChangesProjectSwitchAndCodeAreaCollapse(t *testing.T) {
 	tt.Frame()
 	maybeSavePNG(tt, "omni-v4-editor-icons.png")
 
-	// Collapse code area -> only File Tree + right expand rail visible
+	// Collapse code area -> only File Tree + single ToolHeader expand control visible (no duplicate right rail)
 	a.State.EditorCodeCollapsed = true
 	tt.Frame()
 	maybeSavePNG(tt, "omni-v4-code-collapsed.png")
-	if !tt.HasText("展开代码编辑区") || !tt.HasText("alpha.go") {
+	if !tt.HasText("展开文件内容区") || !tt.HasText("alpha.go") {
 		t.Fatalf("expected collapsed code editor to keep File Tree and expand control visible, texts=%v", tt.Texts())
+	}
+	if tt.HasText("展开代码编辑区") {
+		t.Fatalf("expected duplicate slim right-edge expand rail to be removed")
 	}
 
 	// Opening a file automatically re-expands the code editor area
@@ -1869,8 +1875,11 @@ func TestIconButtonsChangesProjectSwitchAndCodeAreaCollapse(t *testing.T) {
 		t.Fatal("expected OpenFile to automatically expand collapsed code editor area")
 	}
 	tt.Frame()
-	if !tt.HasText("收起代码编辑区") {
+	if !tt.HasText("收起文件内容区") {
 		t.Fatalf("expected expanded code editor to show collapse toggle, texts=%v", tt.Texts())
+	}
+	if tt.HasText("收起代码编辑区") {
+		t.Fatalf("expected duplicate tab-bar collapse button to be removed")
 	}
 }
 
@@ -4671,4 +4680,995 @@ printf '%%s\n' '{"event":"result","result":{"conversation_id":"agy_wf_followup_9
 	auto.HistoryExpanded = true
 	tt.Frame()
 	maybeSavePNG(tt, "omni-v20-auto-history-artifacts.png")
+}
+
+func TestEditorDualCloseRightStripeAndSidebarToggle(t *testing.T) {
+	t.Setenv("OMNI_HOME", t.TempDir())
+	a := NewSeeded()
+	a.State.SetLocale("zh-CN")
+	a.State.Layout.IDEHidden = false
+	a.State.Layout.Active[dock.SideMain] = dock.ToolEditor
+	a.State.Layout.Active[dock.SideBottom] = ""
+	a.State.EditorTreeOpen = true
+	a.State.EditorCodeCollapsed = false
+	a.State.OpenThread("t1")
+
+	tt := ui.NewTester(a.View, 1440, 900)
+	tt.Frame()
+
+	// 1a. Editor: close File Tree first, then close File Content -> MUST close ToolEditor completely (no mutual forcing!).
+	if err := tt.Click("显示/隐藏文件树"); err != nil {
+		t.Fatalf("click toggle file tree failed: %v", err)
+	}
+	if a.State.EditorTreeOpen || a.State.EditorCodeCollapsed || a.State.Layout.IDEHidden {
+		t.Fatalf("expected only file tree closed, got tree=%v codeCollapsed=%v ideHidden=%v",
+			a.State.EditorTreeOpen, a.State.EditorCodeCollapsed, a.State.Layout.IDEHidden)
+	}
+	if err := tt.Click("收起文件内容区"); err != nil {
+		t.Fatalf("click collapse file viewer failed: %v", err)
+	}
+	if a.State.EditorTreeOpen || !a.State.EditorCodeCollapsed || !a.State.Layout.IDEHidden || a.State.Layout.ActiveTool(dock.SideMain) != "" {
+		t.Fatalf("expected closing both tree & content to collapse right panel completely, got tree=%v codeCollapsed=%v ideHidden=%v main=%q",
+			a.State.EditorTreeOpen, a.State.EditorCodeCollapsed, a.State.Layout.IDEHidden, a.State.Layout.ActiveTool(dock.SideMain))
+	}
+	// Re-opening ToolEditor from RightStripe automatically restores the last sub-pane (File Content).
+	if err := tt.Click("项目 / 编辑器 (⌘1)"); err != nil {
+		t.Fatalf("click ToolEditor stripe icon to reopen failed: %v", err)
+	}
+	if a.State.Layout.IDEHidden || !a.State.Layout.IsToolVisible(dock.ToolEditor) || a.State.EditorCodeCollapsed {
+		t.Fatalf("expected reopening ToolEditor to restore code viewer, got ideHidden=%v visible=%v codeCollapsed=%v",
+			a.State.Layout.IDEHidden, a.State.Layout.IsToolVisible(dock.ToolEditor), a.State.EditorCodeCollapsed)
+	}
+
+	// 1b. Editor: close File Content first, then close File Tree -> closes right panel cleanly!
+	a.State.EditorTreeOpen = true
+	tt.Frame()
+	if err := tt.Click("收起文件内容区"); err != nil {
+		t.Fatalf("click collapse file viewer failed: %v", err)
+	}
+	if !a.State.EditorTreeOpen || !a.State.EditorCodeCollapsed || a.State.Layout.IDEHidden {
+		t.Fatalf("expected only code editor collapsed with file tree open, got tree=%v codeCollapsed=%v ideHidden=%v",
+			a.State.EditorTreeOpen, a.State.EditorCodeCollapsed, a.State.Layout.IDEHidden)
+	}
+	if err := tt.Click("显示/隐藏文件树"); err != nil {
+		t.Fatalf("click toggle file tree to close last sub-pane failed: %v", err)
+	}
+	if a.State.EditorTreeOpen || !a.State.EditorCodeCollapsed || !a.State.Layout.IDEHidden {
+		t.Fatalf("expected closing last tree sub-pane to collapse right panel, got tree=%v codeCollapsed=%v ideHidden=%v",
+			a.State.EditorTreeOpen, a.State.EditorCodeCollapsed, a.State.Layout.IDEHidden)
+	}
+	// Re-opening ToolEditor restores File Tree (last open sub-pane).
+	if err := tt.Click("项目 / 编辑器 (⌘1)"); err != nil {
+		t.Fatalf("reopen ToolEditor for tree restore failed: %v", err)
+	}
+	if !a.State.EditorTreeOpen || a.State.Layout.IDEHidden {
+		t.Fatalf("expected reopening ToolEditor to restore File Tree, got tree=%v ideHidden=%v",
+			a.State.EditorTreeOpen, a.State.Layout.IDEHidden)
+	}
+
+	// 1c. With Terminal open in SideBottom, closing both Editor sub-panes closes only SideMain while Terminal fills height.
+	a.State.EditorTreeOpen = false
+	a.State.EditorCodeCollapsed = false
+	a.State.ActivateTool(dock.ToolTerminal, false)
+	tt.Frame()
+	if err := tt.Click("收起文件内容区"); err != nil {
+		t.Fatalf("collapse last editor sub-pane with terminal open failed: %v", err)
+	}
+	if a.State.Layout.IDEHidden || a.State.Layout.ActiveTool(dock.SideMain) != "" || a.State.Layout.ActiveTool(dock.SideBottom) != dock.ToolTerminal {
+		t.Fatalf("expected Terminal to fill right pane after Editor closes, got hidden=%v main=%q bottom=%q",
+			a.State.Layout.IDEHidden, a.State.Layout.ActiveTool(dock.SideMain), a.State.Layout.ActiveTool(dock.SideBottom))
+	}
+	// Clicking active Terminal icon in RightStripe closes Terminal -> right pane collapses completely!
+	if err := tt.Click("终端 (⌥F12)"); err != nil {
+		t.Fatalf("click Terminal stripe icon to toggle closed failed: %v", err)
+	}
+	if !a.State.Layout.IDEHidden || a.State.Layout.HasAnyDockedOpen() {
+		t.Fatalf("expected IDE hidden after closing last Terminal tool, got hidden=%v anyOpen=%v",
+			a.State.Layout.IDEHidden, a.State.Layout.HasAnyDockedOpen())
+	}
+
+	// 2. RightStripe: Main & Bottom tools toggle open/closed, and clicking a hidden Bottom tool opens (not closes) it.
+	if err := tt.Click("变更 / 审查 (⌘0)"); err != nil {
+		t.Fatalf("click Changes icon to open failed: %v", err)
+	}
+	if a.State.Layout.IDEHidden || !a.State.Layout.IsToolVisible(dock.ToolChanges) {
+		t.Fatalf("expected Changes visible after first click")
+	}
+	if err := tt.Click("变更 / 审查 (⌘0)"); err != nil {
+		t.Fatalf("click Changes icon second time to close failed: %v", err)
+	}
+	if !a.State.Layout.IDEHidden || a.State.Layout.IsToolVisible(dock.ToolChanges) {
+		t.Fatalf("expected Changes closed & right pane hidden after second click")
+	}
+	if err := tt.Click("项目 / 编辑器 (⌘1)"); err != nil {
+		t.Fatalf("open Editor failed: %v", err)
+	}
+	if err := tt.Click("Git (⌘9)"); err != nil {
+		t.Fatalf("open Git failed: %v", err)
+	}
+	if err := tt.Click("IDE 面板"); err != nil {
+		t.Fatalf("hide IDE panel via titlebar failed: %v", err)
+	}
+	if !a.State.Layout.IDEHidden {
+		t.Fatalf("expected IDE hidden after clicking TitleBar IDE 面板")
+	}
+	if err := tt.Click("Git (⌘9)"); err != nil {
+		t.Fatalf("click Git icon while IDE hidden failed: %v", err)
+	}
+	if a.State.Layout.IDEHidden || !a.State.Layout.IsToolVisible(dock.ToolGit) {
+		t.Fatalf("expected clicking Git while hidden to open Git, got hidden=%v visible=%v",
+			a.State.Layout.IDEHidden, a.State.Layout.IsToolVisible(dock.ToolGit))
+	}
+
+	// 3. Left Sidebar nav items: click once to open, click again to close and return to active thread.
+	a.State.OpenThread("t1")
+	a.State.ActivateTool(dock.ToolEditor, false)
+	tt.Frame()
+	if err := tt.Click("自动化"); err != nil {
+		t.Fatalf("click 自动化 to open failed: %v", err)
+	}
+	if a.State.View != "automations" {
+		t.Fatalf("expected View=automations, got %q", a.State.View)
+	}
+	if err := tt.Click("自动化"); err != nil {
+		t.Fatalf("click 自动化 second time to close failed: %v", err)
+	}
+	if a.State.View != "thread" {
+		t.Fatalf("expected second click on 自动化 to return to thread, got %q", a.State.View)
+	}
+
+	if err := tt.Click("工作流"); err != nil {
+		t.Fatalf("click 工作流 to open failed: %v", err)
+	}
+	if a.State.View != "workflows" || !a.State.Layout.IDEHidden {
+		t.Fatalf("expected View=workflows and right pane hidden, got view=%q hidden=%v", a.State.View, a.State.Layout.IDEHidden)
+	}
+	if err := tt.Click("工作流"); err != nil {
+		t.Fatalf("click 工作流 second time to close failed: %v", err)
+	}
+	if a.State.View != "thread" || a.State.Layout.IDEHidden {
+		t.Fatalf("expected second click on 工作流 to return to thread and restore right pane, got view=%q hidden=%v", a.State.View, a.State.Layout.IDEHidden)
+	}
+
+	if err := tt.Click("技能与 MCP"); err != nil {
+		t.Fatalf("click 技能与 MCP to open failed: %v", err)
+	}
+	if a.State.View != "extensions" {
+		t.Fatalf("expected View=extensions, got %q", a.State.View)
+	}
+	if err := tt.Click("技能与 MCP"); err != nil {
+		t.Fatalf("click 技能与 MCP second time to close failed: %v", err)
+	}
+	if a.State.View != "thread" {
+		t.Fatalf("expected second click on 技能与 MCP to return to thread, got %q", a.State.View)
+	}
+
+	if err := tt.Click("新建线程"); err != nil {
+		t.Fatalf("click 新建线程 to open failed: %v", err)
+	}
+	if a.State.View != "newthread" {
+		t.Fatalf("expected View=newthread, got %q", a.State.View)
+	}
+	if err := tt.Click("新建线程"); err != nil {
+		t.Fatalf("click 新建线程 second time to return failed: %v", err)
+	}
+	if a.State.View != "thread" {
+		t.Fatalf("expected second click on 新建线程 to return to active thread, got %q", a.State.View)
+	}
+
+	// 4. Keyboard shortcuts also toggle tool windows & nav views open/closed!
+	a.State.ActivateTool(dock.ToolEditor, false)
+	a.State.HideTool(dock.ToolGit)
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.Key1) // toggle ToolEditor closed
+	if !a.State.Layout.IDEHidden || a.State.Layout.IsToolVisible(dock.ToolEditor) {
+		t.Fatalf("expected Cmd+1 to toggle ToolEditor closed, got hidden=%v visible=%v", a.State.Layout.IDEHidden, a.State.Layout.IsToolVisible(dock.ToolEditor))
+	}
+	tt.Key(ui.Cmd, ui.Key1) // toggle ToolEditor open again
+	if a.State.Layout.IDEHidden || !a.State.Layout.IsToolVisible(dock.ToolEditor) {
+		t.Fatalf("expected second Cmd+1 to reopen ToolEditor, got hidden=%v visible=%v", a.State.Layout.IDEHidden, a.State.Layout.IsToolVisible(dock.ToolEditor))
+	}
+	tt.Key(ui.Ctrl|ui.Alt, ui.KeyA) // open automations
+	if a.State.View != "automations" {
+		t.Fatalf("expected Ctrl+Alt+A to open automations, got %q", a.State.View)
+	}
+	tt.Key(ui.Ctrl|ui.Alt, ui.KeyA) // toggle automations closed -> thread
+	if a.State.View != "thread" {
+		t.Fatalf("expected second Ctrl+Alt+A to close automations back to thread, got %q", a.State.View)
+	}
+
+	// 5. Lightweight mode (IDEDisabled=true): closing both tree & content also collapses right pane cleanly!
+	a.State.SetIDEDisabled(true)
+	a.State.EditorTreeOpen = true
+	a.State.EditorCodeCollapsed = false
+	tt.Frame()
+	if err := tt.Click("显示/隐藏文件树"); err != nil {
+		t.Fatalf("lightweight mode click tree toggle failed: %v", err)
+	}
+	if err := tt.Click("收起文件内容区"); err != nil {
+		t.Fatalf("lightweight mode click code toggle failed: %v", err)
+	}
+	if !a.State.Layout.IDEHidden {
+		t.Fatalf("expected right pane collapsed in lightweight mode when both tree & content closed")
+	}
+	if err := tt.Click("显示/隐藏文件与 Git 面板"); err != nil {
+		t.Fatalf("lightweight mode reopen via titlebar failed: %v", err)
+	}
+	if a.State.Layout.IDEHidden || a.State.EditorCodeCollapsed {
+		t.Fatalf("expected lightweight mode titlebar button to reopen panel & restore content, got hidden=%v codeCollapsed=%v",
+			a.State.Layout.IDEHidden, a.State.EditorCodeCollapsed)
+	}
+}
+
+func TestRightPanelNoDuplicatesAndClickAtToggleStability(t *testing.T) {
+	t.Setenv("OMNI_HOME", t.TempDir())
+	a := NewSeeded()
+	a.State.SetLocale("zh-CN")
+	a.PersistLayout = true
+	a.State.OnLayoutChanged = a.saveLayoutIfEnabled
+
+	// Add >99 diffs so the RightStripe Changes badge tests 99+ capping and click hit-testing.
+	wsID := a.State.Win.Workspace
+	extraDiffs := make([]*state.DiffFile, 0, 135)
+	for i := 0; i < 135; i++ {
+		extraDiffs = append(extraDiffs, &state.DiffFile{
+			Path: fmt.Sprintf("pkg/file_%03d.go", i),
+		})
+	}
+	a.State.DiffsByWS[wsID] = append(a.State.DiffsByWS[wsID], extraDiffs...)
+
+	// Enter lightweight mode (IDEDisabled=true) with narrow right pane (<420px) & collapsed file content.
+	a.State.SetIDEDisabled(true)
+	a.State.Layout.Sizes["ide.width"] = 360
+	a.State.EditorTreeOpen = true
+	a.State.EditorCodeCollapsed = true
+
+	tt := ui.NewTester(a.View, 1000, 680)
+	tt.Frame()
+
+	// 1. No duplicate buttons & no useless single-pane maximize button & badge capped at 99+.
+	if tt.HasText("展开代码编辑区") || tt.HasText("收起代码编辑区") {
+		t.Fatalf("expected duplicate slim-rail / tab-bar code toggle buttons to be removed")
+	}
+	if tt.HasText("最大化 / 还原") {
+		t.Fatalf("expected single-pane ToolHeader to omit useless maximize button")
+	}
+	if !tt.HasText("99+") || tt.HasText("135") {
+		t.Fatalf("expected >99 diff badge to be capped at 99+, texts=%v", tt.Texts())
+	}
+
+	// 2. Clicking File Content toggle at exact same (x, y) opens on click 1 and closes on click 2.
+	codeRect, ok := tt.Find("展开文件内容区")
+	if !ok {
+		t.Fatalf("expected single ToolHeader file viewer toggle button")
+	}
+	cx, cy := codeRect.X+codeRect.W/2, codeRect.Y+codeRect.H/2
+	tt.ClickAt(cx, cy)
+	if a.State.EditorCodeCollapsed {
+		t.Fatalf("expected first ClickAt on file viewer toggle to expand content area")
+	}
+	// Even at narrow IDEW=360 (<420), File Tree MUST remain visible when EditorTreeOpen=true!
+	if !tt.HasText("全部折叠") {
+		t.Fatalf("expected File Tree to remain visible alongside code viewer even when IDEW < 420")
+	}
+	tt.ClickAt(cx, cy)
+	if !a.State.EditorCodeCollapsed {
+		t.Fatalf("expected second ClickAt at exact same (x, y) on file viewer toggle to collapse content area")
+	}
+
+	// 3. Clicking File Tree toggle at exact same (x, y) while code is open hides & restores tree even at IDEW < 420.
+	tt.ClickAt(cx, cy) // re-expand code
+	treeRect, ok := tt.Find("显示/隐藏文件树")
+	if !ok {
+		t.Fatalf("expected ToolHeader file tree toggle button")
+	}
+	tx, ty := treeRect.X+treeRect.W/2, treeRect.Y+treeRect.H/2
+	tt.ClickAt(tx, ty)
+	if a.State.EditorTreeOpen || tt.HasText("全部折叠") {
+		t.Fatalf("expected ClickAt on file tree toggle to hide tree at narrow width")
+	}
+	tt.ClickAt(tx, ty)
+	if !a.State.EditorTreeOpen || !tt.HasText("全部折叠") {
+		t.Fatalf("expected second ClickAt on file tree toggle to restore tree at narrow width")
+	}
+
+	// 4. RightStripe buttons: exact same (x, y) opens on click 1 and closes on click 2!
+	// 4a. ToolEditor (currently open -> click closes, click again opens, click again closes)
+	edRect, ok := tt.Find("项目 / 编辑器 (⌘1)")
+	if !ok {
+		t.Fatalf("expected ToolEditor button in RightStripe")
+	}
+	ex, ey := edRect.X+edRect.W/2, edRect.Y+edRect.H/2
+	tt.ClickAt(ex, ey)
+	if !a.State.Layout.IDEHidden || a.State.Layout.IsToolVisible(dock.ToolEditor) {
+		t.Fatalf("expected ClickAt on active ToolEditor stripe icon to close panel")
+	}
+	tt.ClickAt(ex, ey)
+	if a.State.Layout.IDEHidden || !a.State.Layout.IsToolVisible(dock.ToolEditor) {
+		t.Fatalf("expected ClickAt on hidden ToolEditor stripe icon to open panel")
+	}
+	tt.ClickAt(ex, ey)
+	if !a.State.Layout.IDEHidden || a.State.Layout.IsToolVisible(dock.ToolEditor) {
+		t.Fatalf("expected second ClickAt on ToolEditor stripe icon to close panel again")
+	}
+
+	// 4b. ToolChanges (click directly on top-right 99+ badge area -> opens, click exact same spot -> closes!)
+	chRect, ok := tt.Find("变更 / 审查 (⌘0)")
+	if !ok {
+		t.Fatalf("expected ToolChanges button in RightStripe")
+	}
+	bx, by := chRect.X+chRect.W-4, chRect.Y+4
+	tt.ClickAt(bx, by)
+	if a.State.Layout.IDEHidden || !a.State.Layout.IsToolVisible(dock.ToolChanges) {
+		t.Fatalf("expected ClickAt on ToolChanges badge area to open Changes")
+	}
+	tt.ClickAt(bx, by)
+	if !a.State.Layout.IDEHidden || a.State.Layout.IsToolVisible(dock.ToolChanges) {
+		t.Fatalf("expected second ClickAt on ToolChanges badge area to close Changes")
+	}
+
+	// 4c. ToolGit (bottom dock -> open alongside Editor makes maximize button appear, second click closes Git!)
+	tt.ClickAt(ex, ey) // open Editor
+	gitRect, ok := tt.Find("Git (⌘9)")
+	if !ok {
+		t.Fatalf("expected ToolGit button in RightStripe")
+	}
+	gx, gy := gitRect.X+gitRect.W/2, gitRect.Y+gitRect.H/2
+	tt.ClickAt(gx, gy)
+	if !a.State.Layout.IsToolVisible(dock.ToolGit) || !tt.HasText("最大化 / 还原") {
+		t.Fatalf("expected opening second docked tool to show Git and reveal maximize button")
+	}
+	tt.ClickAt(gx, gy)
+	if a.State.Layout.IsToolVisible(dock.ToolGit) || a.State.Layout.IDEHidden {
+		t.Fatalf("expected second ClickAt on Git stripe icon to close only Git while keeping Editor open")
+	}
+
+	// 4d. TitleBar lightweight right-panel toggle: click closes, click again reopens.
+	tbRect, ok := tt.Find("显示/隐藏文件与 Git 面板")
+	if !ok {
+		t.Fatalf("expected TitleBar right-panel toggle button")
+	}
+	tbx, tby := tbRect.X+tbRect.W/2, tbRect.Y+tbRect.H/2
+	tt.ClickAt(tbx, tby)
+	if !a.State.Layout.IDEHidden {
+		t.Fatalf("expected TitleBar right-panel toggle to hide panel")
+	}
+	// Verify persisted closed state survives restart (SyncLayoutSettings must NOT clobber IDEHidden!).
+	restarted := New()
+	restarted.LoadPersistedLayout()
+	if !restarted.State.Layout.IDEDisabled || !restarted.State.Layout.IDEHidden {
+		t.Fatalf("expected restarted app to preserve IDEDisabled=true and IDEHidden=true, got disabled=%v hidden=%v",
+			restarted.State.Layout.IDEDisabled, restarted.State.Layout.IDEHidden)
+	}
+	tt.ClickAt(tbx, tby)
+	if a.State.Layout.IDEHidden || !a.State.Layout.IsToolVisible(dock.ToolEditor) {
+		t.Fatalf("expected second ClickAt on TitleBar right-panel toggle to reopen panel")
+	}
+
+	// 4e. RightStripe Skills & MCP button: exact same (x, y) opens & returns to thread.
+	a.State.OpenThread("t1")
+	tt.Frame()
+	extRect, ok := tt.Find("技能与 MCP")
+	if !ok {
+		t.Fatalf("expected Skills & MCP button in RightStripe")
+	}
+	sx, sy := extRect.X+extRect.W/2, extRect.Y+extRect.H/2
+	tt.ClickAt(sx, sy)
+	if a.State.View != "extensions" {
+		t.Fatalf("expected first ClickAt on Skills & MCP to open extensions view, got %q", a.State.View)
+	}
+	tt.ClickAt(sx, sy)
+	if a.State.View != "thread" {
+		t.Fatalf("expected second ClickAt on Skills & MCP to close back to thread, got %q", a.State.View)
+	}
+}
+
+func TestAgentPanelFileLinkOpensContentWithoutForcingFileTree(t *testing.T) {
+	t.Setenv("OMNI_HOME", t.TempDir())
+	projDir := t.TempDir()
+	mainPath := filepath.Join(projDir, "main.go")
+	helperPath := filepath.Join(projDir, "helper.go")
+	if err := os.WriteFile(mainPath, []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(helperPath, []byte("package main\n\nfunc helper() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	extPath := filepath.Join(t.TempDir(), "SUMMARY.md")
+	if err := os.WriteFile(extPath, []byte("# Summary\n\nAll done.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := New()
+	a.State.SetLocale("zh-CN")
+	if err := a.State.OpenLocalProject(projDir); err != nil {
+		t.Fatal(err)
+	}
+	th := &state.Thread{
+		ID:        "th-file-link",
+		Project:   a.State.ProjectID,
+		Workspace: a.State.Win.Workspace,
+		Title:     "文件链接测试",
+		Status:    "idle",
+		Messages: []state.ThreadMessage{
+			{
+				ID:   "m-link",
+				Role: "agent",
+				Blocks: []state.MessageBlock{
+					{Kind: "link", Title: "打开 main.go", Path: mainPath, Icon: "file-code"},
+					{Kind: "link", Title: "打开 helper.go", Path: helperPath, Icon: "file-code"},
+					{Kind: "link", Title: "打开外部报告", Path: extPath, Icon: "file-text"},
+				},
+			},
+		},
+	}
+	a.State.Threads = append(a.State.Threads, th)
+	a.State.OpenThread(th.ID)
+
+	// Case 1: Right panel is closed (even with default EditorTreeOpen=true) -> clicking file link opens ONLY file content!
+	a.State.EditorTreeOpen = true
+	a.State.SetIDEHidden(true)
+
+	tt := ui.NewTester(a.View, 1440, 900)
+	tt.Frame()
+	if err := tt.Click("打开 main.go"); err != nil {
+		t.Fatalf("click file link card failed: %v", err)
+	}
+	ws := a.State.ActiveWorkspace()
+	if a.State.Layout.IDEHidden || !a.State.Layout.IsToolVisible(dock.ToolEditor) {
+		t.Fatalf("expected Editor panel visible after clicking file link")
+	}
+	if a.State.EditorCodeCollapsed || ws == nil || ws.IDE == nil || ws.IDE.ActiveFile != "main.go" {
+		t.Fatalf("expected main.go content opened, codeCollapsed=%v activeFile=%q", a.State.EditorCodeCollapsed, ws.IDE.ActiveFile)
+	}
+	if a.State.EditorTreeOpen || tt.HasText("全部折叠") {
+		t.Fatalf("expected clicking file link from Agent panel NOT to open optional File Tree, treeOpen=%v", a.State.EditorTreeOpen)
+	}
+
+	// Case 2: Editor is open with File Tree closed -> clicking another project file link keeps File Tree closed!
+	if err := tt.Click("打开 helper.go"); err != nil {
+		t.Fatalf("click second file link card failed: %v", err)
+	}
+	if ws.IDE.ActiveFile != "helper.go" || a.State.EditorCodeCollapsed {
+		t.Fatalf("expected helper.go opened in content pane, activeFile=%q codeCollapsed=%v", ws.IDE.ActiveFile, a.State.EditorCodeCollapsed)
+	}
+	if a.State.EditorTreeOpen || tt.HasText("全部折叠") {
+		t.Fatalf("expected second file link click to keep optional File Tree closed, treeOpen=%v", a.State.EditorTreeOpen)
+	}
+
+	// Case 3: External artifact link while right panel is closed -> opens ONLY file content!
+	a.State.EditorTreeOpen = true
+	a.State.SetIDEHidden(true)
+	tt.Frame()
+	if err := tt.Click("打开外部报告"); err != nil {
+		t.Fatalf("click external artifact link card failed: %v", err)
+	}
+	if a.State.Layout.IDEHidden || a.State.EditorCodeCollapsed || ws.IDE.ActiveFile != extPath {
+		t.Fatalf("expected external SUMMARY.md opened in content pane, hidden=%v codeCollapsed=%v activeFile=%q",
+			a.State.Layout.IDEHidden, a.State.EditorCodeCollapsed, ws.IDE.ActiveFile)
+	}
+	if a.State.EditorTreeOpen || tt.HasText("全部折叠") {
+		t.Fatalf("expected external file link NOT to open optional File Tree, treeOpen=%v", a.State.EditorTreeOpen)
+	}
+
+	// Case 4: User explicitly toggled File Tree open while Editor is visible -> clicking a file link preserves their open tree!
+	a.State.ToggleEditorTree()
+	tt.Frame()
+	if !a.State.EditorTreeOpen {
+		t.Fatalf("expected ToggleEditorTree to open File Tree")
+	}
+	if err := tt.Click("打开 main.go"); err != nil {
+		t.Fatalf("click file link with tree open failed: %v", err)
+	}
+	if !a.State.EditorTreeOpen || a.State.EditorCodeCollapsed || ws.IDE.ActiveFile != "main.go" {
+		t.Fatalf("expected explicitly-opened File Tree to remain open when clicking link, treeOpen=%v codeCollapsed=%v activeFile=%q",
+			a.State.EditorTreeOpen, a.State.EditorCodeCollapsed, ws.IDE.ActiveFile)
+	}
+}
+
+func TestChatThinkingPlanCollapsibleChangesAndCaches(t *testing.T) {
+	t.Setenv("OMNI_HOME", t.TempDir())
+	projDir := t.TempDir()
+	mainPath := filepath.Join(projDir, "main.go")
+	utilPath := filepath.Join(projDir, "util.go")
+	if err := os.WriteFile(mainPath, []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(utilPath, []byte("package main\n\nfunc util() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := New()
+	a.State.SetLocale("zh-CN")
+	if err := a.State.OpenLocalProject(projDir); err != nil {
+		t.Fatal(err)
+	}
+
+	th := &state.Thread{
+		ID:           "th-claude-blocks",
+		Project:      a.State.ProjectID,
+		Workspace:    a.State.Win.Workspace,
+		Title:        "思维链与变更折叠测试",
+		Status:       "running",
+		RunningStage: "步骤 2/3：编写单元测试",
+		Messages: []state.ThreadMessage{
+			{
+				ID:        "m-agent",
+				Role:      "agent",
+				Provider:  "claude",
+				Model:     "claude-sonnet-4-6",
+				StartedAt: time.Now().Add(-3 * time.Second),
+				Blocks: []state.MessageBlock{
+					{
+						ItemID:    "thk-1",
+						Kind:      "thinking",
+						Text:      "先检查文件变更再验证测试。",
+						StartedAt: time.Now().Add(-2 * time.Second),
+						Completed: false,
+					},
+					{
+						ItemID: "plan-1",
+						Kind:   "plan",
+						PlanSteps: []state.PlanStep{
+							{Text: "分析根因", Status: "done"},
+							{Text: "编写单元测试", Status: "active"},
+							{Text: "全量验证", Status: "todo"},
+						},
+					},
+					{
+						ItemID: "chg-1",
+						Kind:   "changes",
+						ChangeFiles: []state.ChangeFileRef{
+							{Path: "main.go", Added: 12, Removed: 3},
+							{Path: "util.go", Added: 5, Removed: 1},
+						},
+					},
+				},
+			},
+		},
+	}
+	a.State.Threads = append(a.State.Threads, th)
+	a.State.OpenThread(th.ID)
+	a.State.SetIDEHidden(true)
+
+	tt := ui.NewTester(a.View, 1440, 900)
+	tt.Frame()
+
+	// 1. Live thinking block auto-expands while running, AND user can manually collapse it even mid-stream!
+	if !tt.HasText("先检查文件变更再验证测试。") {
+		t.Fatalf("expected active thinking block to auto-expand while running, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("思考过程"); err != nil {
+		t.Fatalf("click live thinking header to collapse failed: %v", err)
+	}
+	if tt.HasText("先检查文件变更再验证测试。") {
+		t.Fatalf("expected manual click on live thinking header to collapse thinking text")
+	}
+
+	// Mark thinking completed with duration -> displays "思考了 1.5s", click re-expands!
+	th.Messages[0].Blocks[0].Completed = true
+	th.Messages[0].Blocks[0].DurationSec = 1.5
+	tt.Frame()
+	if !tt.HasText("思考了 1.5s") {
+		t.Fatalf("expected completed thinking header to show duration, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("思考过程"); err != nil {
+		t.Fatalf("click completed thinking header to expand failed: %v", err)
+	}
+	if !tt.HasText("先检查文件变更再验证测试。") {
+		t.Fatalf("expected clicking completed thinking header to expand thinking text")
+	}
+
+	// 2. Step progress card ("步骤进度"): expanded by default, click collapses with active step summary, click re-expands!
+	if !tt.HasText("步骤进度") || !tt.HasText("1/3") || !tt.HasText("分析根因") {
+		t.Fatalf("expected step progress card expanded by default, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("步骤进度"); err != nil {
+		t.Fatalf("click step progress header to collapse failed: %v", err)
+	}
+	if tt.HasText("分析根因") || !tt.HasText("· 编写单元测试") {
+		t.Fatalf("expected collapsed step progress card to hide step rows and show active preview, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("步骤进度"); err != nil {
+		t.Fatalf("click step progress header to re-expand failed: %v", err)
+	}
+	if !tt.HasText("分析根因") {
+		t.Fatalf("expected step progress card to re-expand on second click")
+	}
+
+	// 3. Claude-style Changed Files card: collapsed by default, click expands file rows, file icon opens content without tree, click again collapses!
+	if !tt.HasText("2 个文件已更改") {
+		t.Fatalf("expected changed files summary header, texts=%v", tt.Texts())
+	}
+	if tt.HasText("util.go") {
+		t.Fatalf("expected changed files list to be collapsed by default like Claude, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("2 个文件已更改"); err != nil {
+		t.Fatalf("click changed files header to expand failed: %v", err)
+	}
+	if !tt.HasText("main.go") || !tt.HasText("util.go") {
+		t.Fatalf("expected expanded changed files card to show main.go and util.go, texts=%v", tt.Texts())
+	}
+	// Clicking quick open-file icon opens file content directly without opening File Tree
+	a.State.EditorTreeOpen = true
+	if err := tt.Click("打开文件内容"); err != nil {
+		t.Fatalf("click quick open-file icon in changed files card failed: %v", err)
+	}
+	if a.State.Layout.IDEHidden || a.State.EditorTreeOpen || a.State.EditorCodeCollapsed {
+		t.Fatalf("expected quick open-file button to open content without forcing tree, hidden=%v tree=%v codeCollapsed=%v",
+			a.State.Layout.IDEHidden, a.State.EditorTreeOpen, a.State.EditorCodeCollapsed)
+	}
+	if err := tt.Click("2 个文件已更改"); err != nil {
+		t.Fatalf("click changed files header second time to collapse failed: %v", err)
+	}
+	if tt.HasText("util.go") {
+		t.Fatalf("expected second click on changed files header to collapse file list")
+	}
+
+	// 4. Performance caches: Changes dir tree cache & Java package tree cache invalidate cleanly!
+	a.State.ChangesTreeMode = "dir"
+	a.State.DiffsByWS[a.State.Win.Workspace] = []*state.DiffFile{
+		{Path: "pkg/a.go", Status: "M", Added: 2},
+		{Path: "pkg/b.go", Status: "A", Added: 5},
+	}
+	a.State.ActivateTool(dock.ToolChanges, false)
+	tt.Frame()
+	key1 := a.State.ChangesTreeCacheKey
+	tree1 := a.State.ChangesTreeCache
+	if key1 == "" || len(tree1) == 0 {
+		t.Fatalf("expected ChangesTreeCache populated on render")
+	}
+	tt.Frame()
+	if a.State.ChangesTreeCacheKey != key1 || &a.State.ChangesTreeCache[0] != &tree1[0] {
+		t.Fatalf("expected ChangesTreeCache to be reused across unchanged frames")
+	}
+	a.State.DiffsByWS[a.State.Win.Workspace] = append(a.State.DiffsByWS[a.State.Win.Workspace], &state.DiffFile{Path: "pkg/c.go", Status: "A", Added: 1})
+	tt.Frame()
+	if a.State.ChangesTreeCacheKey == key1 {
+		t.Fatalf("expected ChangesTreeCache to invalidate when diffs change")
+	}
+}
+
+func TestMarkdownPreviewSourceSplitAndOutline(t *testing.T) {
+	a := NewSeeded()
+	proj := a.State.ActiveProject()
+	if proj == nil {
+		t.Fatal("missing active project")
+	}
+	mdPath := "docs/ARCHITECTURE.md"
+	proj.Files[mdPath] = `# Omni 架构指南
+
+欢迎使用 Omni。
+
+## 快速开始
+
+` + "```bash\n# This comment inside code fence must not appear in outline\ngo test ./...\n```" + `
+
+### 模块划分
+
+这里是模块说明。
+
+## 语音与图片
+
+支持剪贴板粘贴图片与语音对话。
+`
+	a.State.OpenFile(mdPath, 1)
+	a.State.EditorTreeOpen = false
+
+	tt := ui.NewTester(a.View, 1440, 900)
+	tt.Frame()
+
+	// 1. Default mode is Preview with Outline open
+	if a.State.EffectiveMDViewMode() != "preview" {
+		t.Fatalf("expected default MDViewMode=preview, got %q", a.State.EffectiveMDViewMode())
+	}
+	if !a.State.MDOutlineOpen {
+		t.Fatalf("expected MDOutlineOpen=true by default")
+	}
+	if !tt.HasText("预览") || !tt.HasText("源码") || !tt.HasText("分屏") || !tt.HasText("大纲") {
+		t.Fatalf("expected Markdown mode controls and outline header, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("Omni 架构指南") || !tt.HasText("快速开始") || !tt.HasText("语音与图片") {
+		t.Fatalf("expected outline & preview headings visible, texts=%v", tt.Texts())
+	}
+	if tt.HasText("This comment inside code fence must not appear in outline") {
+		// Code block content appears in preview body, verify outline itself has exactly 4 headings!
+		if len(a.State.MDOutlineCache) != 4 {
+			t.Fatalf("expected exactly 4 outline headings (ignoring code fence #), got %+v", a.State.MDOutlineCache)
+		}
+	}
+
+	// 2. Click outline item ("语音与图片") -> updates MDActiveHeading and cursor line
+	if err := tt.Click("大纲 语音与图片"); err != nil {
+		t.Fatalf("click outline item failed: %v", err)
+	}
+	if a.State.MDActiveHeading != 3 {
+		t.Fatalf("expected MDActiveHeading=3 after clicking 4th outline heading, got %d", a.State.MDActiveHeading)
+	}
+	if ws := a.State.ActiveWorkspace(); ws == nil || ws.IDE == nil || ws.IDE.CursorLine != 16 {
+		t.Fatalf("expected cursor line jumped to 16, got %+v", ws.IDE)
+	}
+
+	// 3. Toggle Outline closed & reopened
+	if err := tt.Click("显示/隐藏大纲"); err != nil {
+		t.Fatalf("click outline toggle failed: %v", err)
+	}
+	if a.State.MDOutlineOpen {
+		t.Fatalf("expected outline closed after toggle click")
+	}
+	if err := tt.Click("显示/隐藏大纲"); err != nil {
+		t.Fatalf("click outline toggle second time failed: %v", err)
+	}
+	if !a.State.MDOutlineOpen {
+		t.Fatalf("expected outline reopened after second toggle click")
+	}
+
+	// 4. Switch to Source mode and Split mode cleanly
+	if err := tt.Click("源码"); err != nil {
+		t.Fatalf("click Source mode failed: %v", err)
+	}
+	if a.State.EffectiveMDViewMode() != "source" {
+		t.Fatalf("expected MDViewMode=source, got %q", a.State.EffectiveMDViewMode())
+	}
+	tt.Frame()
+
+	if err := tt.Click("分屏"); err != nil {
+		t.Fatalf("click Split mode failed: %v", err)
+	}
+	if a.State.EffectiveMDViewMode() != "split" {
+		t.Fatalf("expected MDViewMode=split, got %q", a.State.EffectiveMDViewMode())
+	}
+	tt.Frame()
+}
+
+func TestComposerImagePasteCopyAndLightboxPreview(t *testing.T) {
+	t.Setenv("OMNI_HOME", t.TempDir())
+
+	a := NewSeeded()
+	a.State.SetIDEHidden(true)
+	a.State.AgentDriverFactory = func(_ *state.Provider, _ string) (agent.Driver, error) {
+		return &stubAgentDriver{replyText: "已收到图片并完成分析。"}, nil
+	}
+
+	// Generate a valid 32x24 PNG
+	img := image.NewRGBA(image.Rect(0, 0, 32, 24))
+	for y := 0; y < 24; y++ {
+		for x := 0; x < 32; x++ {
+			img.Set(x, y, color.RGBA{R: 79, G: 140, B: 247, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	rawPNG := pngBuf.Bytes()
+
+	tt := ui.NewTester(a.View, 1440, 900)
+	tt.Frame()
+
+	// 1. Put PNG into clipboard and paste into Composer via Cmd+V (OnPaste hook)
+	tt.SetClipboardData(transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, rawPNG))))
+	if err := tt.Click("Agent 输入框"); err != nil {
+		t.Fatalf("focus composer failed: %v", err)
+	}
+	tt.Key(ui.Cmd, ui.KeyV)
+	tt.Frame()
+
+	if len(a.State.DraftCtx) != 1 || a.State.DraftCtx[0].Kind != "img" {
+		t.Fatalf("expected 1 pasted image attachment in DraftCtx, got %+v", a.State.DraftCtx)
+	}
+	ref := a.State.DraftCtx[0]
+	if ref.Width != 32 || ref.Height != 24 || ref.ImagePath == "" {
+		t.Fatalf("expected 32x24 persisted PNG attachment, got %+v", ref)
+	}
+	if _, err := os.Stat(ref.ImagePath); err != nil {
+		t.Fatalf("persisted image missing on disk: %v", err)
+	}
+
+	// Verify CLI prompt formatting preserves image path metadata
+	prompt := agent.FormatUserPrompt(agent.UserTurn{Text: "看看这张图", Contexts: a.State.DraftCtx}, "")
+	if !strings.Contains(prompt, `kind="img"`) || !strings.Contains(prompt, ref.ImagePath) {
+		t.Fatalf("expected FormatUserPrompt to include image context path, got %q", prompt)
+	}
+
+	// 2. Click thumbnail -> opens ModalImagePreview Lightbox with dimensions and Copy button
+	if err := tt.Click("预览图片 " + ref.Label); err != nil {
+		t.Fatalf("click composer image thumbnail failed: %v", err)
+	}
+	if a.State.Modal != state.ModalImagePreview {
+		t.Fatalf("expected ModalImagePreview open, got %q", a.State.Modal)
+	}
+	if !tt.HasText("32 × 24") || !tt.HasText("复制图片") {
+		t.Fatalf("expected lightbox dimensions and Copy Image button, texts=%v", tt.Texts())
+	}
+
+	// 3. Clear clipboard, click "复制图片", verify PNG bytes are written back to clipboard!
+	tt.SetClipboardData(transfer.Data{})
+	if err := tt.Click("复制图片"); err != nil {
+		t.Fatalf("click Copy Image in lightbox failed: %v", err)
+	}
+	cb := tt.ClipboardData()
+	gotPNG, err := cb.Read(transfer.PNG)
+	if err != nil || len(gotPNG) == 0 {
+		t.Fatalf("expected PNG data written back to clipboard, got err=%v len=%d", err, len(gotPNG))
+	}
+
+	// 4. Close Lightbox and submit empty text with attached image -> sends user message with image!
+	if err := tt.Click("关闭预览"); err != nil {
+		t.Fatalf("click close preview failed: %v", err)
+	}
+	if a.State.Modal != state.ModalNone {
+		t.Fatalf("expected lightbox closed, got %q", a.State.Modal)
+	}
+
+	th := a.State.ActiveThread()
+	th.Messages = nil
+	a.State.SubmitComposer("")
+	tt.Frame()
+
+	if len(th.Messages) < 1 {
+		t.Fatalf("expected empty-text submit with attached image to send message")
+	}
+	userMsg := th.Messages[0]
+	if userMsg.Role != "user" || len(userMsg.Contexts) != 1 || userMsg.Contexts[0].Kind != "img" {
+		t.Fatalf("expected sent user message to preserve image attachment, got %+v", userMsg)
+	}
+	if len(a.State.DraftCtx) != 0 {
+		t.Fatalf("expected DraftCtx cleared after submit, got %+v", a.State.DraftCtx)
+	}
+
+	// Clicking sent message image thumbnail reopens Lightbox!
+	if err := tt.Click("预览图片 " + ref.Label); err != nil {
+		t.Fatalf("click user message image thumbnail failed: %v", err)
+	}
+	if a.State.Modal != state.ModalImagePreview {
+		t.Fatalf("expected ModalImagePreview reopened from user message thumbnail, got %q", a.State.Modal)
+	}
+}
+
+type fakeVoiceBackend struct {
+	mu          sync.Mutex
+	onEvent     func(voice.Event)
+	listenCount int
+	speakCalls  []voice.SpeakOptions
+	speakDone   chan struct{}
+}
+
+func (f *fakeVoiceBackend) StartListening(_ context.Context, _ voice.ListenOptions, onEvent func(voice.Event)) error {
+	f.mu.Lock()
+	f.listenCount++
+	f.onEvent = onEvent
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeVoiceBackend) StopListening() error { return nil }
+
+func (f *fakeVoiceBackend) Emit(ev voice.Event) {
+	f.mu.Lock()
+	cb := f.onEvent
+	f.mu.Unlock()
+	if cb != nil {
+		cb(ev)
+	}
+}
+
+func (f *fakeVoiceBackend) Speak(_ context.Context, opts voice.SpeakOptions) error {
+	f.mu.Lock()
+	f.speakCalls = append(f.speakCalls, opts)
+	done := f.speakDone
+	f.mu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	return nil
+}
+
+func (f *fakeVoiceBackend) StopSpeaking() error { return nil }
+func (f *fakeVoiceBackend) CheckPermissions(_ context.Context, _ bool) (voice.Permissions, error) {
+	return voice.Permissions{Microphone: "authorized", Speech: "authorized", HelperReady: true}, nil
+}
+func (f *fakeVoiceBackend) OpenPermissionSettings(_ string) error { return nil }
+func (f *fakeVoiceBackend) Close() error                          { return nil }
+
+func TestComposerVoiceDictationConversationAndSettings(t *testing.T) {
+	t.Setenv("OMNI_HOME", t.TempDir())
+
+	a := NewSeeded()
+	a.State.SetIDEHidden(true)
+	a.State.AgentDriverFactory = func(_ *state.Provider, _ string) (agent.Driver, error) {
+		return &stubAgentDriver{replyText: "已为您**修复**完成。\n```go\nreturn nil\n```"}, nil
+	}
+
+	vb := &fakeVoiceBackend{}
+	a.State.EnsureVoice().SetBackend(vb)
+
+	tt := ui.NewTester(a.View, 1440, 900)
+	tt.Frame()
+
+	// 1. Dictation (语音输入): streams into DraftText without auto-sending
+	prevMsgs := len(a.State.ActiveThread().Messages)
+	if err := tt.Click("语音输入"); err != nil {
+		t.Fatalf("click Voice Input button failed: %v", err)
+	}
+	if !tt.HasText("语音输入中 · 请说话") {
+		t.Fatalf("expected dictation banner visible, texts=%v", tt.Texts())
+	}
+	vb.Emit(voice.Event{Kind: voice.EventPartial, Text: "帮我优化"})
+	tt.Frame()
+	if a.State.DraftText != "帮我优化" {
+		t.Fatalf("expected live partial transcript in DraftText, got %q", a.State.DraftText)
+	}
+	vb.Emit(voice.Event{Kind: voice.EventFinal, Text: "帮我优化代码"})
+	tt.Frame()
+	if a.State.DraftText != "帮我优化代码" {
+		t.Fatalf("expected final transcript in DraftText, got %q", a.State.DraftText)
+	}
+	if len(a.State.ActiveThread().Messages) != prevMsgs {
+		t.Fatalf("dictation must NOT auto-send message")
+	}
+
+	// 2. Voice Conversation (语音对话): pause auto-sends -> Agent replies -> TTS speaks stripped text -> auto-resumes listening
+	a.State.DraftText = ""
+	if err := tt.Click("语音对话"); err != nil {
+		t.Fatalf("click Voice Conversation button failed: %v", err)
+	}
+	if !tt.HasText("语音对话 · 正在聆听（停顿自动发送）") {
+		t.Fatalf("expected voice conversation listening banner, texts=%v", tt.Texts())
+	}
+	vb.Emit(voice.Event{Kind: voice.EventSilence, Text: "检查一下测试"})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		vb.mu.Lock()
+		spoken := len(vb.speakCalls)
+		lc := vb.listenCount
+		vb.mu.Unlock()
+		if spoken == 1 && lc >= 3 && a.State.Voice.Status().Phase == voice.PhaseListening {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	vb.mu.Lock()
+	if len(vb.speakCalls) != 1 {
+		vb.mu.Unlock()
+		t.Fatalf("expected Agent reply spoken once in voice conversation mode, got %d calls (status=%+v)",
+			len(vb.speakCalls), a.State.Voice.Status())
+	}
+	spokenText := vb.speakCalls[0].Text
+	listenCnt := vb.listenCount
+	vb.mu.Unlock()
+
+	if strings.Contains(spokenText, "return nil") || !strings.Contains(spokenText, "修复") {
+		t.Fatalf("expected Markdown/code stripped from TTS text, got %q", spokenText)
+	}
+	if listenCnt < 3 || a.State.Voice.Status().Mode != voice.ModeConversation || a.State.Voice.Status().Phase != voice.PhaseListening {
+		t.Fatalf("expected conversation to automatically resume listening after TTS, listens=%d status=%+v",
+			listenCnt, a.State.Voice.Status())
+	}
+
+	// 3. Open Voice Settings page via banner gear shortcut -> renders cleanly
+	if err := tt.Click("语音设置"); err != nil {
+		t.Fatalf("click Voice Settings shortcut failed: %v", err)
+	}
+	if a.State.Modal != state.ModalSettings || a.State.SettingsPage != "voice" {
+		t.Fatalf("expected Settings modal opened to voice page, got modal=%q page=%q", a.State.Modal, a.State.SettingsPage)
+	}
+	if !tt.HasText("语音输入与对话") || !tt.HasText("macOS 系统权限") {
+		t.Fatalf("expected Voice settings content visible, texts=%v", tt.Texts())
+	}
+
+	// Close Settings modal and press Esc to exit Voice Conversation cleanly
+	a.State.Modal = state.ModalNone
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if a.State.IsVoiceActive() {
+		t.Fatalf("expected Esc to exit voice conversation mode, status=%+v", a.State.Voice.Status())
+	}
 }

@@ -59,6 +59,7 @@ var allPages = []pageMeta{
 	{"personal", "Agent", "Agent", "个性化", "Personalization", "user-round-pen", false, false},
 	{"mcp", "Agent", "Agent", "MCP 服务器", "MCP Servers", "plug", false, false},
 	{"computeruse", "Agent", "Agent", "桌面操控 (Computer Use)", "Computer Use", "monitor", false, false},
+	{"voice", "Agent", "Agent", "语音输入与对话", "Voice & Conversation", "mic", false, false},
 	{"usage", "Agent", "Agent", "用量与预算", "Usage & Budget", "gauge", false, false},
 	// 版本控制
 	{"git", "版本控制", "Version Control", "Git", "Git", "git-branch", false, false},

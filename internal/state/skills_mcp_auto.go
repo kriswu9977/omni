@@ -15,6 +15,7 @@ import (
 	"omni/internal/mcp"
 	"omni/internal/policy"
 	"omni/internal/store"
+	"omni/internal/view/dock"
 	"omni/internal/workflow"
 	"omni/internal/workspace"
 )
@@ -725,12 +726,12 @@ func (s *AppState) CreateWorkflow(template string) *workflow.Workflow {
 }
 
 // OpenWorkflowView enters the Workflow view, remembering the prior screen and right-pane state
-// so the user can return cleanly via the Back button.
+// so the user can return cleanly via the Back button or by clicking Workflows again.
 func (s *AppState) OpenWorkflowView(wfID string, showHub bool) {
 	if s.View != "workflows" {
 		s.WfReturnView = s.View
-		s.IDEBeforeWf = !s.Layout.IDEHidden
-		s.Layout.IDEHidden = true
+		s.IDEBeforeWf = !s.Layout.IDEHidden && s.Layout.HasAnyDockedOpen()
+		s.Layout.SetIDEHidden(true)
 	}
 	s.View = "workflows"
 	if wfID != "" {
@@ -744,18 +745,18 @@ func (s *AppState) OpenWorkflowView(wfID string, showHub bool) {
 // LeaveWorkflowView exits the Workflow view back to the previous view and restores the right pane if it was open.
 func (s *AppState) LeaveWorkflowView() {
 	if s.IDEBeforeWf {
-		s.Layout.IDEHidden = false
 		s.IDEBeforeWf = false
+		s.Layout.SetIDEHidden(false)
+		if s.Layout.IsToolVisible(dock.ToolEditor) {
+			s.RestoreEditorSubPaneIfBothClosed()
+		}
+		s.SaveLayout()
 	}
 	target := s.WfReturnView
 	s.WfReturnView = ""
 	s.WfShowHub = false
 	if target == "" || target == "workflows" {
-		if s.ThreadID != "" {
-			target = "thread"
-		} else {
-			target = "newthread"
-		}
+		target = s.defaultReturnView()
 	}
 	s.View = target
 }

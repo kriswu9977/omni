@@ -29,9 +29,16 @@ type mdThemeCacheKey struct {
 	bg, tx, accent ui.Color
 }
 
+type mdOptsCacheKey struct {
+	theme mdThemeCacheKey
+	state *state.AppState
+}
+
 var (
 	mdCodeThemeCache = map[mdThemeCacheKey]*editor.Theme{}
 	mdThemeObjCache  = map[mdThemeCacheKey]*markdown.Theme{}
+	mdOptsCacheMu    sync.RWMutex
+	mdOptsCache      = map[mdOptsCacheKey]*markdown.Options{}
 	cuBitmapMu       sync.Mutex
 	cuBitmapCache    = map[string]*ui.Bitmap{}
 	cuBitmapOrder    []string
@@ -43,11 +50,25 @@ var (
 )
 
 // claudeMarkdownOptions builds a Claude Desktop–inspired editorial Markdown theme with
-// cached theme pointers (so mygo/ui/markdown preserves incremental parse & highlight caches
-// across frames), smooth word-by-word streaming reveal, custom code block headers, and
-// clickable workspace file links.
+// cached Options & Theme pointers (so mygo/ui/markdown preserves incremental parse & highlight
+// caches across frames with zero per-frame closure allocations), smooth word-by-word streaming
+// reveal, custom code block headers, and clickable workspace file links.
 func claudeMarkdownOptions(p theme.Palette, s *state.AppState) *markdown.Options {
 	key := mdThemeCacheKey{bg: p.Bg, tx: p.Tx, accent: p.Accent}
+	optKey := mdOptsCacheKey{theme: key, state: s}
+	mdOptsCacheMu.RLock()
+	if cached := mdOptsCache[optKey]; cached != nil {
+		mdOptsCacheMu.RUnlock()
+		return cached
+	}
+	mdOptsCacheMu.RUnlock()
+
+	mdOptsCacheMu.Lock()
+	defer mdOptsCacheMu.Unlock()
+	if cached := mdOptsCache[optKey]; cached != nil {
+		return cached
+	}
+
 	mdTheme := mdThemeObjCache[key]
 	if mdTheme == nil {
 		codeColors := mdCodeThemeCache[key]
@@ -99,7 +120,7 @@ func claudeMarkdownOptions(p theme.Palette, s *state.AppState) *markdown.Options
 		mdThemeObjCache[key] = mdTheme
 	}
 
-	return &markdown.Options{
+	opts := &markdown.Options{
 		Theme:  mdTheme,
 		Reveal: claudeRevealCfg,
 		OnLink: func(rawURL string) {
@@ -109,6 +130,12 @@ func claudeMarkdownOptions(p theme.Palette, s *state.AppState) *markdown.Options
 			renderClaudeCodeBlock(c, p, s, b)
 		},
 	}
+	// Keep cache bounded across headless test runs that create many transient AppStates.
+	if len(mdOptsCache) > 32 {
+		clear(mdOptsCache)
+	}
+	mdOptsCache[optKey] = opts
+	return opts
 }
 
 func renderClaudeCodeBlock(c *ui.Context, p theme.Palette, s *state.AppState, b *markdown.CodeBlockView) {
@@ -204,6 +231,18 @@ func formatCompactTokens(n int64) string {
 	return fmt.Sprintf("%d", n)
 }
 
+func hasAgentReplyText(msg *state.ThreadMessage) bool {
+	if msg == nil {
+		return false
+	}
+	for i := range msg.Blocks {
+		if msg.Blocks[i].Kind == "text" && strings.TrimSpace(msg.Blocks[i].Text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func agentReplyPlainText(msg *state.ThreadMessage) string {
 	if msg == nil {
 		return ""
@@ -215,6 +254,20 @@ func agentReplyPlainText(msg *state.ThreadMessage) string {
 		}
 	}
 	return strings.Join(parts, "\n\n")
+}
+
+func countExecutedSteps(msg *state.ThreadMessage) int {
+	if msg == nil {
+		return 0
+	}
+	n := 0
+	for i := range msg.Blocks {
+		switch msg.Blocks[i].Kind {
+		case "explore", "cmd", "edit", "computer", "subagent":
+			n++
+		}
+	}
+	return n
 }
 
 // ThreadView renders the active Agent thread: header + scrollable messages + Codex composer.
@@ -309,8 +362,7 @@ func ThreadView(c *ui.Context, p theme.Palette, s *state.AppState, agentW float3
 				}
 				if !s.Layout.IDEDisabled {
 					if widgets.IconBtn(c, p, "panel-left-close", i18n.L("收起 Agent 面板", "Collapse Agent Panel"), 28, p.Tx2, false).Clicked() {
-						s.Layout.AgentCollapsed = true
-						s.SaveLayout()
+						s.SetAgentCollapsed(true)
 					}
 				}
 			})
@@ -370,6 +422,7 @@ func ThreadView(c *ui.Context, p theme.Palette, s *state.AppState, agentW float3
 			ui.Scroll(c).Fill().Padding(18, padX, 18, padX).Children(func() {
 				ui.Column(c).FillWidth().AlignItems(ui.Center).Children(func() {
 					ui.Column(c).FillWidth().MaxWidth(780).Gap(18).Children(func() {
+					mdOptions := claudeMarkdownOptions(p, s)
 					for mi := range th.Messages {
 						msg := &th.Messages[mi]
 						c.Key("msg-" + msg.ID)
@@ -384,11 +437,24 @@ func ThreadView(c *ui.Context, p theme.Palette, s *state.AppState, agentW float3
 						case "user":
 							ui.Column(c).MaxWidthPercent(86).AlignSelf(ui.End).Gap(4).Children(func() {
 								if len(msg.Contexts) > 0 {
-									ui.Row(c).Gap(4).Wrap().Justify(ui.End).Children(func() {
-										for _, ctx := range msg.Contexts {
-											renderContextChip(c, p, ctx, nil)
+									renderImageAttachmentStrip(c, p, s, msg.Contexts, 74, true, nil)
+									hasNonImg := false
+									for _, ctx := range msg.Contexts {
+										if ctx.Kind != "img" || ctx.ImagePath == "" {
+											hasNonImg = true
+											break
 										}
-									})
+									}
+									if hasNonImg {
+										ui.Row(c).Gap(4).Wrap().Justify(ui.End).Children(func() {
+											for _, ctx := range msg.Contexts {
+												if ctx.Kind == "img" && ctx.ImagePath != "" {
+													continue
+												}
+												renderContextChip(c, p, ctx, nil)
+											}
+										})
+									}
 								}
 								ui.Box(c).Padding(9, 14).Radius(14).Background(p.BgElev).Border(1, p.Line).Children(func() {
 									ui.Text(c, msg.Text).FontSize(13.5).TextColor(p.Tx).LineHeight(1.55)
@@ -399,7 +465,6 @@ func ThreadView(c *ui.Context, p theme.Palette, s *state.AppState, agentW float3
 							prov := s.ProviderByID(msg.Provider)
 							isLatest := mi == len(th.Messages)-1
 							isRunningMsg := isLatest && th.Status == "running"
-							mdOptions := claudeMarkdownOptions(p, s)
 							ui.Column(c).FillWidth().Gap(10).Padding(2, 0, 4, 0).Children(func() {
 								// Claude-style clean Agent header (avatar + Agent + Model + quiet meta pill)
 								ui.Row(c).Gap(7).Wrap().AlignItems(ui.Center).Children(func() {
@@ -423,24 +488,35 @@ func ThreadView(c *ui.Context, p theme.Palette, s *state.AppState, agentW float3
 										blk := &msg.Blocks[bi]
 										c.Key(fmt.Sprintf("blk-%s-%d", msg.ID, bi))
 										isStreamingBlk := isRunningMsg && bi == len(msg.Blocks)-1
-										renderBlock(c, p, s, th, blk, mdOptions, isStreamingBlk)
+										renderBlock(c, p, s, th, blk, mdOptions, isRunningMsg, isStreamingBlk)
 									}
-									// Claude-style minimal live streaming pulse while Agent is working
+									// Claude/Antigravity-style minimal live streaming focus + elapsed timer right below blocks
 									if isRunningMsg {
-										stage := th.RunningStage
+										// Schedule a lightweight 1Hz tick so elapsed seconds update smoothly without 60fps busy redraws.
+										c.After(time.Second)
+										stage := strings.TrimSpace(th.RunningFocus)
+										hasExplicitFocus := stage != ""
+										if stage == "" {
+											stage = th.RunningStage
+										}
 										if stage == "" {
 											stage = i18n.L("正在思考与生成…", "Thinking & generating…")
+										}
+										if !hasExplicitFocus {
+											if stepN := countExecutedSteps(msg); stepN > 0 && !strings.HasPrefix(stage, "步骤") && !strings.HasPrefix(stage, "Step") {
+												stage = fmt.Sprintf(i18n.L("已执行 %d 步 · %s", "%d steps · %s"), stepN, stage)
+											}
 										}
 										elapsedTxt := ""
 										if !msg.StartedAt.IsZero() {
 											sec := time.Since(msg.StartedAt).Seconds()
 											if sec >= 1 {
-												elapsedTxt = fmt.Sprintf(" · %.0fs", sec)
+												elapsedTxt = fmt.Sprintf("  %.0fs", sec)
 											}
 										}
-										// Minimal borderless Claude/Antigravity streaming indicator (Stop lives solely on the Composer red button / ⌘.)
+										// Minimal borderless streaming indicator (Stop lives solely on the Composer red button / ⌘.)
 										ui.Row(c).FillWidth().Padding(3, 2).AlignItems(ui.Center).Gap(7).Children(func() {
-											widgets.StatusDot(c, p, "running")
+											renderActiveStepDots(c, p, true)
 											ui.Text(c, stage+elapsedTxt).FontSize(12.2).TextColor(p.Tx3).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 										})
 									}
@@ -448,11 +524,11 @@ func ThreadView(c *ui.Context, p theme.Palette, s *state.AppState, agentW float3
 
 								// Claude-style subtle footer action bar on completed Agent replies (Copy, Retry, Elapsed + Tokens)
 								if !isRunningMsg && len(msg.Blocks) > 0 {
-									replyCopyText := agentReplyPlainText(msg)
-									hasFooterInfo := replyCopyText != "" || msg.DurationSec > 0 || msg.TokensIn > 0 || msg.TokensOut > 0
+									hasCopyText := hasAgentReplyText(msg)
+									hasFooterInfo := hasCopyText || msg.DurationSec > 0 || msg.TokensIn > 0 || msg.TokensOut > 0
 									if hasFooterInfo {
 										ui.Row(c).FillWidth().Padding(2, 0, 0, 2).Gap(4).AlignItems(ui.Center).Children(func() {
-											if replyCopyText != "" {
+											if hasCopyText {
 												copiedRecently := !msg.CopiedAt.IsZero() && c.Now().Sub(msg.CopiedAt) < 2*time.Second
 												cpIc, cpLbl, cpCol := "copy", i18n.L("复制", "Copy"), p.Tx3
 												if copiedRecently {
@@ -468,7 +544,7 @@ func ThreadView(c *ui.Context, p theme.Palette, s *state.AppState, agentW float3
 													ui.Text(c, cpLbl).FontSize(11).TextColor(cpCol).SingleLine()
 												})
 												if cpBtn.Clicked() {
-													c.WriteClipboard(replyCopyText)
+													c.WriteClipboard(agentReplyPlainText(msg))
 													msg.CopiedAt = c.Now()
 													c.After(2 * time.Second)
 												}
@@ -515,7 +591,7 @@ func ThreadView(c *ui.Context, p theme.Palette, s *state.AppState, agentW float3
 	})
 }
 
-func renderBlock(c *ui.Context, p theme.Palette, s *state.AppState, th *state.Thread, blk *state.MessageBlock, mdOptions *markdown.Options, streaming bool) {
+func renderBlock(c *ui.Context, p theme.Palette, s *state.AppState, th *state.Thread, blk *state.MessageBlock, mdOptions *markdown.Options, isRunningMsg, streaming bool) {
 	switch blk.Kind {
 	case "text":
 		if streaming {
@@ -525,11 +601,22 @@ func renderBlock(c *ui.Context, p theme.Palette, s *state.AppState, th *state.Th
 		}
 
 	case "thinking":
-		// Claude-style quiet collapsible "Thought for Xs" block with thin vertical left rail
+		// Claude-style quiet collapsible "Thought for Xs" block with thin vertical left rail.
+		// Auto-expands while actively thinking unless the user manually toggled it, and auto-collapses once done.
+		isThinkingNow := isRunningMsg && !blk.Completed
+		isExpanded := blk.Expanded
+		if isThinkingNow && !blk.UserToggled {
+			isExpanded = true
+		}
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
 			hdrLabel := i18n.L("思考过程", "Thinking")
-			if streaming {
+			if isThinkingNow {
 				hdrLabel = i18n.L("正在思考…", "Thinking…")
+				if !blk.StartedAt.IsZero() {
+					if sec := time.Since(blk.StartedAt).Seconds(); sec >= 1 {
+						hdrLabel = fmt.Sprintf(i18n.L("正在思考… %.0fs", "Thinking… %.0fs"), sec)
+					}
+				}
 			} else if blk.DurationSec >= 0.1 {
 				hdrLabel = fmt.Sprintf(i18n.L("思考了 %.1fs", "Thought for %.1fs"), blk.DurationSec)
 			}
@@ -539,23 +626,24 @@ func renderBlock(c *ui.Context, p theme.Palette, s *state.AppState, th *state.Th
 				hdr.Background(p.BgHover)
 			}
 			hdr.Children(func() {
-				if streaming {
+				if isThinkingNow {
 					widgets.StatusDot(c, p, "running")
 				} else {
 					widgets.Icon(c, "brain", 13, p.Tx3)
 				}
 				ui.Text(c, hdrLabel).FontSize(12).FontWeight(500).TextColor(p.Tx3).SingleLine()
 				chev := "chevron-right"
-				if blk.Expanded || streaming {
+				if isExpanded {
 					chev = "chevron-down"
 				}
 				widgets.Icon(c, chev, 12.5, p.Tx3)
 			})
 			if hdr.Clicked() {
-				blk.Expanded = !blk.Expanded
+				blk.UserToggled = true
+				blk.Expanded = !isExpanded
 			}
-			// Show thinking prose with Claude's signature thin left vertical rail when expanded (or live streaming)
-			if (blk.Expanded || streaming) && strings.TrimSpace(blk.Text) != "" {
+			// Show thinking prose with Claude's signature thin left vertical rail when expanded
+			if isExpanded && strings.TrimSpace(blk.Text) != "" {
 				ui.Box(c).FillWidth().Margin(0, 0, 2, 10).Padding(3, 10, 3, 12).
 					BorderWidth(0, 0, 0, 2).BorderColor(p.Line2).Children(func() {
 					ui.Text(c, strings.TrimSpace(blk.Text)).FontSize(12.2).TextColor(p.Tx3).LineHeight(1.58)
@@ -564,7 +652,8 @@ func renderBlock(c *ui.Context, p theme.Palette, s *state.AppState, th *state.Th
 		})
 
 	case "explore":
-		// Claude-style quiet collapsible activity step (thin rail, no bulky card noise)
+		// Claude-style quiet collapsible activity step (live running dot while active, duration once completed)
+		isStepRunning := isRunningMsg && !blk.Completed
 		ui.Column(c).FillWidth().Gap(3).Children(func() {
 			hdr := ui.ButtonBase(c).FillWidth().Padding(5, 8).Radius(7).Background(p.BgSoft.Alpha(0.65)).
 				Border(1, p.Line).AlignItems(ui.Center).Gap(7).Cursor(ui.CursorPointer).Label(blk.Title)
@@ -572,10 +661,17 @@ func renderBlock(c *ui.Context, p theme.Palette, s *state.AppState, th *state.Th
 				hdr.Background(p.BgHover)
 			}
 			hdr.Children(func() {
-				widgets.Icon(c, "search", 13, p.Tx3)
+				if isStepRunning {
+					widgets.StatusDot(c, p, "running")
+				} else {
+					widgets.Icon(c, "search", 13, p.Tx3)
+				}
 				ui.Text(c, blk.Title).FontSize(12.2).TextColor(p.Tx2).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 				if len(blk.Items) > 1 {
 					ui.Text(c, fmt.Sprintf("%d 项", len(blk.Items))).FontSize(10.5).TextColor(p.Tx3).SingleLine().Shrink(0)
+				}
+				if !isStepRunning && blk.DurationSec >= 0.1 {
+					ui.Text(c, fmt.Sprintf("%.1fs", blk.DurationSec)).Font("monospace").FontSize(10.5).TextColor(p.Tx3).SingleLine().Shrink(0)
 				}
 				chev := "chevron-right"
 				if blk.Expanded {
@@ -600,15 +696,22 @@ func renderBlock(c *ui.Context, p theme.Palette, s *state.AppState, th *state.Th
 		})
 
 	case "cmd":
+		isCmdRunning := isRunningMsg && !blk.Completed && blk.Result == ""
 		ui.Column(c).FillWidth().Radius(9).Background(p.BgSoft).Border(1, p.Line).Clip().Children(func() {
 			hdr := ui.ButtonBase(c).FillWidth().Padding(6, 10).AlignItems(ui.Center).Gap(7).Cursor(ui.CursorPointer).Label(blk.Title)
 			if hdr.Hovered() {
 				hdr.Background(p.BgHover)
 			}
 			hdr.Children(func() {
-				widgets.Icon(c, "square-terminal", 13.5, p.Tx3)
+				if isCmdRunning {
+					widgets.StatusDot(c, p, "running")
+				} else {
+					widgets.Icon(c, "square-terminal", 13.5, p.Tx3)
+				}
 				ui.Text(c, blk.Title).Font("monospace").FontSize(11.8).TextColor(p.Tx).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-				if blk.Result != "" {
+				if isCmdRunning {
+					ui.Text(c, i18n.L("执行中…", "Running…")).FontSize(11).TextColor(p.Accent).SingleLine().Shrink(0)
+				} else if blk.Result != "" {
 					col := p.Green
 					ic := "check"
 					if !blk.ResultOK {
@@ -617,6 +720,9 @@ func renderBlock(c *ui.Context, p theme.Palette, s *state.AppState, th *state.Th
 					}
 					widgets.Icon(c, ic, 12.5, col)
 					ui.Text(c, blk.Result).FontSize(11.2).TextColor(col).SingleLine().Shrink(0)
+				}
+				if !isCmdRunning && blk.DurationSec >= 0.1 {
+					ui.Text(c, fmt.Sprintf("%.1fs", blk.DurationSec)).Font("monospace").FontSize(10.5).TextColor(p.Tx3).SingleLine().Shrink(0)
 				}
 				chev := "chevron-right"
 				if blk.Expanded {
@@ -864,21 +970,30 @@ func renderBlock(c *ui.Context, p theme.Palette, s *state.AppState, th *state.Th
 		})
 
 	case "edit":
+		isEditRunning := isRunningMsg && !blk.Completed
 		row := ui.ButtonBase(c).FillWidth().Padding(6, 10).Radius(8).Background(p.BgSoft).Border(1, p.Line).
 			AlignItems(ui.Center).Gap(7).Cursor(ui.CursorPointer).Label("已编辑 " + blk.Path)
 		if row.Hovered() {
 			row.Background(p.BgHover)
 		}
 		row.Children(func() {
-			widgets.Icon(c, "file-pen", 13.5, p.Accent)
-			ui.Text(c, "已编辑").FontSize(12).TextColor(p.Tx2).SingleLine().Shrink(0)
+			if isEditRunning {
+				widgets.StatusDot(c, p, "running")
+			} else {
+				widgets.Icon(c, "file-pen", 13.5, p.Accent)
+			}
+			lbl := i18n.L("已编辑", "Edited")
+			if isEditRunning {
+				lbl = i18n.L("正在编辑", "Editing")
+			}
+			ui.Text(c, lbl).FontSize(12).TextColor(p.Tx2).SingleLine().Shrink(0)
 			ui.Text(c, blk.Path).Font("monospace").FontSize(11.8).TextColor(p.Tx).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 			widgets.DiffStat(c, p, blk.Added, blk.Removed)
 			widgets.Icon(c, "arrow-up-right", 13, p.Tx3)
 		})
 		if row.Clicked() {
 			s.DiffSelected = blk.Path
-			s.Layout.Activate(dock.ToolChanges, false)
+			s.ActivateTool(dock.ToolChanges, false)
 		}
 
 	case "video":
@@ -980,7 +1095,7 @@ func renderBlock(c *ui.Context, p theme.Palette, s *state.AppState, th *state.Th
 				if blk.Path != "" {
 					s.OpenArtifactFile(blk.Path, 1)
 				} else if blk.ToolTarget != "" {
-					s.Layout.Activate(blk.ToolTarget, false)
+					s.ActivateTool(blk.ToolTarget, false)
 				}
 			}
 			if blk.FolderPath != "" {
@@ -994,29 +1109,94 @@ func renderBlock(c *ui.Context, p theme.Palette, s *state.AppState, th *state.Th
 
 	case "plan":
 		done := 0
+		activeStep := ""
 		for _, st := range blk.PlanSteps {
-			if st.Status == "done" {
+			if st.Status == "done" || st.Status == "skipped" {
 				done++
+			} else if activeStep == "" && st.Status == "active" {
+				activeStep = st.Text
 			}
 		}
-		ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Border(1, p.Line).Background(p.BgCard).Gap(6).Children(func() {
-			ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
-				widgets.Icon(c, "list-checks", 15, p.Tx2)
-				ui.Text(c, "计划").FontSize(13).FontWeight(600).TextColor(p.Tx)
-				ui.Text(c, fmt.Sprintf("%d/%d", done, len(blk.PlanSteps))).FontSize(12).TextColor(p.Tx3)
+		total := len(blk.PlanSteps)
+		allDone := total > 0 && done == total
+		isExpanded := blk.Expanded
+		if !blk.UserToggled {
+			// Auto-expanded while steps are in progress (or in static fixtures), collapsible anytime.
+			isExpanded = true
+		}
+		if isRunningMsg && !allDone && activeStep != "" {
+			c.After(450 * time.Millisecond)
+		}
+		ui.Column(c).FillWidth().Radius(10).Border(1, p.Line).Background(p.BgCard).Clip().Children(func() {
+			hdr := ui.ButtonBase(c).FillWidth().Padding(8, 10, 8, 12).Background(p.BgSoft).
+				AlignItems(ui.Center).Gap(7).Cursor(ui.CursorPointer).Label(i18n.L("步骤进度", "Step Progress"))
+			if hdr.Hovered() {
+				hdr.Background(p.BgHover)
+			}
+			hdr.Children(func() {
+				if isRunningMsg && !allDone && activeStep != "" {
+					renderActiveStepDots(c, p, true)
+				} else if allDone {
+					widgets.Icon(c, "circle-check", 14, p.Green)
+				} else {
+					widgets.Icon(c, "list-checks", 14.5, p.Tx2)
+				}
+				ui.Text(c, i18n.L("步骤进度", "Progress")).FontSize(12.5).FontWeight(600).TextColor(p.Tx).SingleLine().Shrink(0)
+				countCol := p.Tx3
+				if allDone {
+					countCol = p.Green
+				}
+				ui.Text(c, fmt.Sprintf("%d/%d", done, total)).Font("monospace").FontSize(11.5).TextColor(countCol).SingleLine().Shrink(0)
+				if !isExpanded && activeStep != "" {
+					ui.Text(c, "· "+activeStep).FontSize(11.5).TextColor(p.Tx3).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+				} else {
+					ui.Spacer(c)
+				}
+				chev := "chevron-right"
+				if isExpanded {
+					chev = "chevron-down"
+				}
+				widgets.Icon(c, chev, 13, p.Tx3)
 			})
-			for _, st := range blk.PlanSteps {
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					switch st.Status {
-					case "done":
-						widgets.Icon(c, "circle-check", 14, p.Green)
-						ui.Text(c, st.Text).FontSize(12.5).TextColor(p.Tx3)
-					case "active":
-						widgets.StatusDot(c, p, "running")
-						ui.Text(c, st.Text).FontSize(12.5).TextColor(p.Tx)
-					default:
-						widgets.Icon(c, "circle", 14, p.Tx3)
-						ui.Text(c, st.Text).FontSize(12.5).TextColor(p.Tx2)
+			if hdr.Clicked() {
+				blk.UserToggled = true
+				blk.Expanded = !isExpanded
+			}
+			// Compact progress bar
+			if total > 0 {
+				pct := float32(done) / float32(total) * 100
+				barCol := p.Accent
+				if allDone {
+					barCol = p.Green
+				}
+				ui.Box(c).Height(2).FillWidth().Background(p.Line).Children(func() {
+					if pct > 0 {
+						ui.Box(c).Height(2).WidthPercent(pct).Background(barCol)
+					}
+				})
+			}
+			if isExpanded {
+				ui.Column(c).FillWidth().Padding(8, 12, 10, 12).Gap(7).Children(func() {
+					for _, st := range blk.PlanSteps {
+						ui.Row(c).Gap(9).AlignItems(ui.Center).Children(func() {
+							switch st.Status {
+							case "done":
+								widgets.Icon(c, "circle-check", 14, p.Green)
+								ui.Text(c, st.Text).FontSize(12.5).TextColor(p.Tx3)
+							case "active":
+								renderActiveStepDots(c, p, isRunningMsg)
+								ui.Text(c, st.Text).FontSize(12.5).FontWeight(500).TextColor(p.Tx)
+							case "failed":
+								widgets.Icon(c, "circle-x", 14, p.Red)
+								ui.Text(c, st.Text).FontSize(12.5).TextColor(p.Red)
+							case "skipped":
+								widgets.Icon(c, "minus", 14, p.Tx3)
+								ui.Text(c, st.Text).FontSize(12.5).TextColor(p.Tx3)
+							default:
+								widgets.Icon(c, "circle", 14, p.Tx3)
+								ui.Text(c, st.Text).FontSize(12.5).TextColor(p.Tx2)
+							}
+						})
 					}
 				})
 			}
@@ -1104,39 +1284,67 @@ func renderBlock(c *ui.Context, p theme.Palette, s *state.AppState, th *state.Th
 		})
 
 	case "changes":
+		// Claude-style collapsible changed-files summary card (compact by default; click header to expand/collapse).
 		totAdd, totDel := 0, 0
 		for _, f := range blk.ChangeFiles {
 			totAdd += f.Added
 			totDel += f.Removed
 		}
-		ui.Column(c).FillWidth().Radius(11).Border(1, p.Line).Clip().Children(func() {
-			ui.Row(c).FillWidth().Padding(8, 10, 8, 12).Background(p.BgSoft).
-				BorderWidth(0, 0, 1, 0).BorderColor(p.Line).AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
-				widgets.Icon(c, "git-compare", 15, p.Tx2)
-				ui.Text(c, fmt.Sprintf("%d 个文件已更改", len(blk.ChangeFiles))).FontSize(13).FontWeight(500).TextColor(p.Tx).SingleLine()
-				widgets.DiffStat(c, p, totAdd, totDel)
-				ui.Spacer(c)
-				if widgets.Btn(c, p, widgets.BtnDefault, 24, "", "审查", "").Clicked() {
-					s.Layout.Activate(dock.ToolChanges, false)
+		ui.Column(c).FillWidth().Radius(11).Border(1, p.Line).Background(p.BgCard).Clip().Children(func() {
+			hdrBorderB := float32(0)
+			if blk.Expanded && len(blk.ChangeFiles) > 0 {
+				hdrBorderB = 1
+			}
+			ui.Row(c).FillWidth().Padding(5, 8, 5, 6).Background(p.BgSoft).
+				BorderWidth(0, 0, hdrBorderB, 0).BorderColor(p.Line).AlignItems(ui.Center).Gap(6).Children(func() {
+				titleTxt := fmt.Sprintf(i18n.L("%d 个文件已更改", "%d files changed"), len(blk.ChangeFiles))
+				toggleBtn := ui.ButtonBase(c).Grow(1).MinWidth(0).Padding(4, 6).Radius(7).
+					Justify(ui.Start).AlignItems(ui.Center).Gap(7).Cursor(ui.CursorPointer).Label(titleTxt)
+				if toggleBtn.Hovered() {
+					toggleBtn.Background(p.BgHover)
 				}
-				if widgets.Btn(c, p, widgets.BtnPrimary, 24, "git-pull-request", "创建 PR", "").Clicked() {
+				toggleBtn.Children(func() {
+					chev := "chevron-right"
+					if blk.Expanded {
+						chev = "chevron-down"
+					}
+					widgets.Icon(c, chev, 13, p.Tx3)
+					widgets.Icon(c, "git-compare", 14.5, p.Tx2)
+					ui.Text(c, titleTxt).FontSize(12.8).FontWeight(500).TextColor(p.Tx).SingleLine().Ellipsis("…")
+					widgets.DiffStat(c, p, totAdd, totDel)
+				})
+				if toggleBtn.Clicked() {
+					blk.Expanded = !blk.Expanded
+				}
+				if widgets.Btn(c, p, widgets.BtnDefault, 24, "", i18n.L("审查", "Review"), "").Clicked() {
+					s.ActivateTool(dock.ToolChanges, false)
+				}
+				if widgets.Btn(c, p, widgets.BtnPrimary, 24, "git-pull-request", i18n.L("创建 PR", "Create PR"), "").Clicked() {
 					s.Toast("ok", "已准备 PR #419: "+th.Title)
 				}
 			})
-			for _, f := range blk.ChangeFiles {
-				cf := f
-				row := ui.ButtonBase(c).FillWidth().Padding(6, 12).AlignItems(ui.Center).Gap(8).Cursor(ui.CursorPointer).Label(cf.Path)
-				if row.Hovered() {
-					row.Background(p.BgHover)
-				}
-				row.Children(func() {
-					widgets.Icon(c, "file-code", 14, p.FileIconColor(".go"))
-					ui.Text(c, cf.Path).Font("monospace").FontSize(12).TextColor(p.Tx).SingleLine().Ellipsis("…").Grow(1)
-					widgets.DiffStat(c, p, cf.Added, cf.Removed)
-				})
-				if row.Clicked() {
-					s.DiffSelected = cf.Path
-					s.Layout.Activate(dock.ToolChanges, false)
+			if blk.Expanded {
+				for _, f := range blk.ChangeFiles {
+					cf := f
+					ui.Row(c).FillWidth().Padding(0, 8, 0, 4).AlignItems(ui.Center).Gap(4).Children(func() {
+						row := ui.ButtonBase(c).Grow(1).MinWidth(0).Padding(6, 8).Radius(6).
+							Justify(ui.Start).AlignItems(ui.Center).Gap(8).Cursor(ui.CursorPointer).Label(cf.Path)
+						if row.Hovered() {
+							row.Background(p.BgHover)
+						}
+						row.Children(func() {
+							widgets.Icon(c, "file-code", 13.5, p.FileIconColor(filepath.Ext(cf.Path)))
+							ui.Text(c, cf.Path).Font("monospace").FontSize(12).TextColor(p.Tx).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+							widgets.DiffStat(c, p, cf.Added, cf.Removed)
+						})
+						if row.Clicked() {
+							s.DiffSelected = cf.Path
+							s.ActivateTool(dock.ToolChanges, false)
+						}
+						if widgets.IconBtn(c, p, "external-link", i18n.L("打开文件内容", "Open File"), 22, p.Tx3, false).Clicked() {
+							s.OpenArtifactFile(cf.Path, 1)
+						}
+					})
 				}
 			}
 		})
@@ -1390,10 +1598,33 @@ func Composer(c *ui.Context, p theme.Palette, s *state.AppState, isNew bool, age
 				cardBorder = p.Red.Alpha(0.55)
 			}
 
+			// One-shot clipboard image paste triggered from '+' menu
+			svc := c.Services()
+			if s.PendingClipboardImagePaste {
+				s.PendingClipboardImagePaste = false
+				if !tryPasteClipboardImage(svc, s, "") {
+					s.Toast("info", i18n.L("剪贴板中未检测到图片", "No image found in clipboard"))
+				}
+			}
+
 			// Main rounded composer card (explicit stable key prevents focus loss when suggest bar mounts/unmounts!)
 			c.Key("cmp-card")
-			ui.Column(c).FillWidth().Radius(15).Background(p.BgElev).Border(1, cardBorder).
-				Padding(8, 8, 7, 10).Gap(4).Shadow(0, 4, 18, 0, p.Shadow2).Clip().Children(func() {
+			cmpCard := ui.Column(c).FillWidth().Radius(15).Background(p.BgElev).Border(1, cardBorder).
+				Padding(8, 8, 7, 10).Gap(4).Shadow(0, 4, 18, 0, p.Shadow2).Clip()
+			if dropped := cmpCard.DroppedFiles(); len(dropped) > 0 {
+				imgAdded := 0
+				for _, fp := range dropped {
+					if state.IsImagePath(fp) {
+						if _, err := s.AttachImageFile(fp); err == nil {
+							imgAdded++
+						}
+					}
+				}
+				if imgAdded > 0 {
+					s.Toast("ok", fmt.Sprintf(i18n.L("已拖入 %d 张图片（点击缩略图可预览）", "Attached %d image(s) — click thumbnail to preview"), imgAdded))
+				}
+			}
+			cmpCard.Children(func() {
 				// Active Mode Banner Strip (Claude Code / Codex style) when Plan or non-default permission mode is active
 				if s.PlanMode || s.ActivePerm != policy.Auto {
 					c.Key("cmp-mode-strip")
@@ -1422,32 +1653,56 @@ func Composer(c *ui.Context, p theme.Palette, s *state.AppState, isNew bool, age
 					})
 				}
 
-				// Attached Context Chips Row (.cmp-ctx)
+				// Attached Image Thumbnails & Context Chips Row (.cmp-ctx)
 				if len(s.DraftCtx) > 0 {
-					c.Key("cmp-ctx-row")
-					ui.Row(c).FillWidth().Gap(4).Wrap().Padding(2, 2, 4, 2).Children(func() {
-						for i, ctx := range s.DraftCtx {
-							idx := i
-							renderContextChip(c, p, ctx, func() {
-								s.DraftCtx = append(s.DraftCtx[:idx], s.DraftCtx[idx+1:]...)
-								s.ComposerFocus = true
-							})
+					renderImageAttachmentStrip(c, p, s, s.DraftCtx, 58, false, func(idx int) {
+						if idx >= 0 && idx < len(s.DraftCtx) {
+							s.DraftCtx = append(s.DraftCtx[:idx], s.DraftCtx[idx+1:]...)
+							s.ComposerFocus = true
 						}
 					})
+					hasNonImg := false
+					for _, ctx := range s.DraftCtx {
+						if ctx.Kind != "img" || ctx.ImagePath == "" {
+							hasNonImg = true
+							break
+						}
+					}
+					if hasNonImg {
+						c.Key("cmp-ctx-row")
+						ui.Row(c).FillWidth().Gap(4).Wrap().Padding(2, 2, 4, 2).Children(func() {
+							for i, ctx := range s.DraftCtx {
+								if ctx.Kind == "img" && ctx.ImagePath != "" {
+									continue
+								}
+								idx := i
+								renderContextChip(c, p, ctx, func() {
+									s.DraftCtx = append(s.DraftCtx[:idx], s.DraftCtx[idx+1:]...)
+									s.ComposerFocus = true
+								})
+							}
+						})
+					}
 				}
 
+				// Active Voice Dictation / Voice Conversation live banner
+				renderVoiceBanner(c, p, s)
+
 				// Multi-line auto-growing TextArea with stable key so focus is NEVER dropped while typing / @ #
-				ph := i18n.L("继续追问… @ 文件 · # 资源 · / 命令与切换模式", "Follow up… @ files · # IDE · / commands & modes")
+				ph := i18n.L("继续追问… @ 文件 · # 资源 · ⌘V 粘贴图片 · / 命令", "Follow up… @ files · # IDE · ⌘V paste image · / commands")
 				minLines := 1
 				if isNew {
 					minLines = 2
-					ph = i18n.L("描述任务… @ 引用文件 · # IDE 资源 · / 命令与切换模式", "Describe a task… @ files · # IDE · / commands & modes")
+					ph = i18n.L("描述任务… @ 引用文件 · ⌘V 粘贴图片 · / 命令与切换模式", "Describe a task… @ files · ⌘V paste image · / commands & modes")
 				} else if ultraCompact {
 					minLines = 2
 				}
 				c.Key("cmp-textarea")
 				ta := ui.TextAreaBase(c, &s.DraftText).Lines(minLines, 7).Placeholder(ph).
 					FontSize(13.5).TextColor(p.Tx).FillWidth().Padding(4, 4, 5, 4).Label("Agent 输入框").
+					OnPaste(func(pastedText string) bool {
+						return tryPasteClipboardImage(svc, s, pastedText)
+					}).
 					OnTextKey(func(k ui.TextKey) bool {
 						curText := k.Text()
 						// Shift+Tab cycles Agent Mode (Ask -> Plan -> Auto -> Read-only), just like Claude Code & Codex!
@@ -1687,6 +1942,9 @@ func Composer(c *ui.Context, p theme.Palette, s *state.AppState, isNew bool, age
 					if pBtn.Clicked() {
 						s.Modal = state.ModalPermMenu
 					}
+
+					// Voice Input (Dictation) + Hands-Free Voice Conversation buttons
+					renderVoiceButtons(c, p, s)
 
 					// Circular inverted Send Button (.send-btn 28x28) — transforms into red Stop button while active thread is running!
 					activeTh := s.ActiveThread()
@@ -2576,4 +2834,35 @@ func fitAspect(srcW, srcH, maxW, maxH float32) (float32, float32) {
 		h = 72
 	}
 	return w, h
+}
+
+// renderActiveStepDots renders a crisp 2×2 pulsing dot matrix matching the active step indicator
+// in Antigravity/Claude step-progress checklists.
+func renderActiveStepDots(c *ui.Context, p theme.Palette, animated bool) {
+	phase := 0
+	if animated {
+		phase = int(time.Now().UnixMilli()/420) % 4
+	}
+	alphas := [4]float32{0.95, 0.45, 0.45, 0.95}
+	if animated {
+		for i := 0; i < 4; i++ {
+			if i == phase {
+				alphas[i] = 1.0
+			} else if (i+1)%4 == phase {
+				alphas[i] = 0.65
+			} else {
+				alphas[i] = 0.28
+			}
+		}
+	}
+	ui.Column(c).Size(14, 14).Center().Gap(2.5).Shrink(0).Children(func() {
+		ui.Row(c).Gap(2.5).Children(func() {
+			ui.Box(c).Size(3.2, 3.2).Radius(1.6).Background(p.Accent.Alpha(alphas[0]))
+			ui.Box(c).Size(3.2, 3.2).Radius(1.6).Background(p.Accent.Alpha(alphas[1]))
+		})
+		ui.Row(c).Gap(2.5).Children(func() {
+			ui.Box(c).Size(3.2, 3.2).Radius(1.6).Background(p.Accent.Alpha(alphas[3]))
+			ui.Box(c).Size(3.2, 3.2).Radius(1.6).Background(p.Accent.Alpha(alphas[2]))
+		})
+	})
 }

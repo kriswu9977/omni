@@ -26,6 +26,7 @@ import (
 	"omni/internal/settings"
 	sshx "omni/internal/ssh"
 	"omni/internal/view/dock"
+	"omni/internal/voice"
 	"omni/internal/workflow"
 	"omni/internal/workspace"
 )
@@ -113,10 +114,11 @@ type Project struct {
 	Branch     string
 	LangReady  bool
 	LangBanner bool
-	DiskBacked bool
-	GitRepos   []GitRepoInfo
-	DirCache   map[string][]DiskEntry
-	Files      map[string]string // relPath -> content (lazily loaded for DiskBacked projects)
+	DiskBacked   bool
+	GitRepos     []GitRepoInfo
+	DirCache     map[string][]DiskEntry
+	JavaPkgCache map[string][]*JavaPackageNode `json:"-"`
+	Files        map[string]string             // relPath -> content (lazily loaded for DiskBacked projects)
 	Symbols    []SymbolDef
 }
 
@@ -181,6 +183,7 @@ func (p *Project) ReadDir(relDir string) []DiskEntry {
 func (p *Project) InvalidateDirCache() {
 	if p != nil {
 		p.DirCache = map[string][]DiskEntry{}
+		p.JavaPkgCache = nil
 	}
 }
 
@@ -239,6 +242,8 @@ type MessageBlock struct {
 	Result      string
 	ResultOK    bool
 	Expanded    bool
+	UserToggled bool      // true once user explicitly clicked collapse/expand (overrides auto-expand during streaming)
+	Completed   bool      // true once EvItemCompleted or EvTurnEnded finalized this block
 	Items       []string  // explore sub-steps
 	Output      string    // cmd stdout/stderr
 	Path        string    // edit file path or clickable artifact file path
@@ -331,6 +336,7 @@ type Thread struct {
 	Title         string
 	Status        string // "running" | "approval" | "done" | "idle" | "queued" | "failed"
 	RunningStage  string // live streaming phase label (e.g. "深度思考中…", "正在生成回复…")
+	RunningFocus  string // high-level current focus from update_focus / update_plan.focus
 	Provider      string
 	Model         string
 	Effort        string
@@ -920,6 +926,7 @@ const (
 	ModalAddMCP         ModalKind = "addmcp"
 	ModalFileOp         ModalKind = "fileop"
 	ModalNewSSHHost     ModalKind = "newsshhost"
+	ModalImagePreview   ModalKind = "imgpreview"
 )
 
 // ExternalFile caches read-only SDK / dependency source files opened via code navigation
@@ -965,9 +972,10 @@ type AppState struct {
 	View         string // "thread" | "newthread" | "automations" | "workflows" | "extensions"
 	ProjectID    string
 	ThreadID     string
-	Win          workspace.WindowState
-	IDEBeforeWf  bool
-	KeymapScheme string // "mac" | "win"
+	Win           workspace.WindowState
+	IDEBeforeWf   bool
+	NavReturnView string
+	KeymapScheme  string // "mac" | "win"
 
 	// Core collections
 	Projects    []*Project
@@ -991,14 +999,25 @@ type AppState struct {
 	ActiveEnv     string // "local" | "worktree" | "cloud"
 	SuggestOpen          string // "" | "@" | "#" | "/"
 	SuggestIdx           int
-	SuggestDismissedText string // keeps Esc-dismissed popup closed until DraftText changes
-	ComposerFocus        bool   // request focus return to composer textarea on next frame
+	SuggestDismissedText       string             // keeps Esc-dismissed popup closed until DraftText changes
+	ComposerFocus              bool               // request focus return to composer textarea on next frame
+	PendingClipboardImagePaste bool               // triggers one-shot clipboard image paste from '+' attach menu
+	ImagePreviewList           []agent.ContextRef // image attachments shown in full-screen ModalImagePreview
+	ImagePreviewIdx            int                // active image index in ModalImagePreview
 
 	// Editor runtime state (cached per project:file)
-	EditorStates         map[string]*editor.State
-	EditorTreeOpen       bool
-	EditorCodeCollapsed  bool
-	EditorTreeW          float32
+	EditorStates          map[string]*editor.State
+	EditorTreeOpen        bool
+	EditorCodeCollapsed   bool
+	EditorLastSubPane     string // "" | "tree" | "code"
+	EditorTreeW           float32
+	MDViewMode            string // "preview" | "source" | "split" (default "preview")
+	MDOutlineOpen         bool
+	MDSplitW              float32
+	MDOutlineCacheKey     string      `json:"-"`
+	MDOutlineCache        []MDHeading `json:"-"`
+	MDActiveHeading       int
+	MDScrollTargetOrdinal int
 	TreeLocatedFile      string
 	FileTreeExcluded     []string
 	FileTreeShowExcluded bool
@@ -1025,7 +1044,9 @@ type AppState struct {
 	ChangesThreadFilter    string
 	ChangesCollapsedDirs   map[string]bool
 	ChangesUnversionedOpen bool
-	ReviewComments       []ReviewComment
+	ChangesTreeCacheKey    string               `json:"-"`
+	ChangesTreeCache       []*CompactedTreeNode `json:"-"`
+	ReviewComments         []ReviewComment
 	CommitMsg            string
 	PreCommitTest        bool
 	PreCommitAI          bool
@@ -1514,6 +1535,13 @@ type AppState struct {
 	ComputerUseCLISynced map[string]bool
 	ComputerUseCLIMsg    map[string]string
 
+	// Voice Input (Dictation) & Hands-Free Voice Conversation
+	Voice              *voice.Controller `json:"-"`
+	VoicePerms         voice.Permissions
+	VoiceProbing       bool
+	VoiceDraftPrefix   string
+	VoiceCloudKeyInput string
+
 	// Per-workspace Git snapshot cache & async refresh coordination (eliminates UI stalls on switch)
 	GitCache          map[workspace.ID]*WorkspaceGitSnapshot `json:"-"`
 	GitRepoRootsCache map[string][]string                    `json:"-"`
@@ -1550,6 +1578,202 @@ func (s *AppState) Notify() {
 func (s *AppState) SaveLayout() {
 	if s.OnLayoutChanged != nil {
 		s.OnLayoutChanged()
+	}
+}
+
+// RestoreEditorSubPaneIfBothClosed restores the last active Editor sub-pane (tree or code)
+// when the Editor tool window is re-opened after both sub-panes were closed.
+func (s *AppState) RestoreEditorSubPaneIfBothClosed() {
+	if s.EditorTreeOpen || !s.EditorCodeCollapsed {
+		return
+	}
+	switch s.EditorLastSubPane {
+	case "tree":
+		s.EditorTreeOpen = true
+	case "code":
+		s.EditorCodeCollapsed = false
+	default:
+		s.EditorTreeOpen = true
+		s.EditorCodeCollapsed = false
+	}
+	s.EditorLastSubPane = ""
+}
+
+// ActivateTool opens or focuses an IDE tool window (toggling it closed when toggleIfActive is true
+// and the tool is currently visible), restores Editor sub-panes if both were previously closed,
+// and persists the updated layout.
+func (s *AppState) ActivateTool(id dock.ToolID, toggleIfActive bool) {
+	if !s.Layout.IsToolEnabled(id) {
+		return
+	}
+	if s.View == "workflows" {
+		s.IDEBeforeWf = false
+	}
+	s.Layout.Activate(id, toggleIfActive)
+	if id == dock.ToolEditor && s.Layout.IsToolVisible(dock.ToolEditor) {
+		s.RestoreEditorSubPaneIfBothClosed()
+	}
+	s.SaveLayout()
+}
+
+// HideTool closes an IDE tool window (auto-collapsing the right pane when no docked tools remain)
+// and persists the updated layout.
+func (s *AppState) HideTool(id dock.ToolID) {
+	if s.View == "workflows" {
+		s.IDEBeforeWf = false
+	}
+	s.Layout.HideTool(id)
+	s.SaveLayout()
+}
+
+// SetIDEHidden shows or hides the docked right IDE pane, restoring Editor sub-panes if needed,
+// and persists the updated layout.
+func (s *AppState) SetIDEHidden(hidden bool) {
+	if s.View == "workflows" {
+		s.IDEBeforeWf = false
+	}
+	s.Layout.SetIDEHidden(hidden)
+	if !hidden && s.Layout.IsToolVisible(dock.ToolEditor) {
+		s.RestoreEditorSubPaneIfBothClosed()
+	}
+	s.SaveLayout()
+}
+
+// SetAgentCollapsed collapses or expands the Agent pane (auto-opening the right IDE pane if needed)
+// and persists the updated layout.
+func (s *AppState) SetAgentCollapsed(collapsed bool) {
+	if collapsed && s.View == "workflows" {
+		s.IDEBeforeWf = false
+	}
+	s.Layout.SetAgentCollapsed(collapsed)
+	if collapsed && s.Layout.IsToolVisible(dock.ToolEditor) {
+		s.RestoreEditorSubPaneIfBothClosed()
+	}
+	s.SaveLayout()
+}
+
+// ToggleSidebar shows or hides the left threads sidebar (expanding Agent first if collapsed)
+// and persists the updated layout.
+func (s *AppState) ToggleSidebar() {
+	if s.Layout.AgentCollapsed && !s.Layout.IDEDisabled {
+		s.Layout.SetAgentCollapsed(false)
+		s.Layout.SidebarHidden = false
+	} else {
+		s.Layout.SidebarHidden = !s.Layout.SidebarHidden
+	}
+	s.SaveLayout()
+}
+
+// ToggleEditorTree toggles the Project File Tree inside ToolEditor.
+// Closing the file tree when the code viewer is already collapsed closes the ToolEditor panel
+// (letting any other docked tool fill the right pane, or collapsing the right pane completely).
+func (s *AppState) ToggleEditorTree() {
+	if s.EditorTreeOpen {
+		s.EditorTreeOpen = false
+		if s.EditorCodeCollapsed {
+			s.EditorLastSubPane = "tree"
+			s.HideTool(dock.ToolEditor)
+		}
+		return
+	}
+	s.EditorTreeOpen = true
+	s.EditorLastSubPane = ""
+	if !s.Layout.IsToolVisible(dock.ToolEditor) {
+		s.ActivateTool(dock.ToolEditor, false)
+	}
+}
+
+// ToggleEditorCode toggles the File Content / Code Viewer inside ToolEditor.
+// Collapsing the code viewer when the file tree is already closed closes the ToolEditor panel
+// (letting any other docked tool fill the right pane, or collapsing the right pane completely).
+func (s *AppState) ToggleEditorCode() {
+	if !s.EditorCodeCollapsed {
+		s.EditorCodeCollapsed = true
+		if !s.EditorTreeOpen {
+			s.EditorLastSubPane = "code"
+			s.HideTool(dock.ToolEditor)
+		}
+		return
+	}
+	s.EditorCodeCollapsed = false
+	s.EditorLastSubPane = ""
+	if !s.Layout.IsToolVisible(dock.ToolEditor) {
+		s.ActivateTool(dock.ToolEditor, false)
+	}
+}
+
+func (s *AppState) hasReturnableThread() bool {
+	if s.ThreadID == "" {
+		return false
+	}
+	for _, t := range s.Threads {
+		if t.ID == s.ThreadID && !t.Archived {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *AppState) defaultReturnView() string {
+	if s.hasReturnableThread() {
+		return "thread"
+	}
+	return "newthread"
+}
+
+// OpenNavView switches the main Agent pane to target ("newthread" | "automations" | "workflows" | "extensions"),
+// expanding Agent if collapsed and restoring the right pane when leaving workflows.
+func (s *AppState) OpenNavView(target string) {
+	if s.Layout.AgentCollapsed {
+		s.Layout.SetAgentCollapsed(false)
+		s.SaveLayout()
+	}
+	if target == "workflows" {
+		s.OpenWorkflowView("", false)
+		return
+	}
+	if s.View == "workflows" {
+		if s.IDEBeforeWf {
+			s.IDEBeforeWf = false
+			s.Layout.SetIDEHidden(false)
+			if s.Layout.IsToolVisible(dock.ToolEditor) {
+				s.RestoreEditorSubPaneIfBothClosed()
+			}
+			s.SaveLayout()
+		}
+		s.WfReturnView = ""
+	}
+	if s.View == "thread" || s.View == "newthread" {
+		s.NavReturnView = s.View
+	}
+	s.View = target
+}
+
+// ToggleNavView opens target if it is not currently visible; if target is already the active
+// visible Agent view, closes it and returns to the prior thread / newthread view.
+func (s *AppState) ToggleNavView(target string) {
+	visible := !s.Layout.AgentCollapsed && s.View == target
+	if !visible {
+		s.OpenNavView(target)
+		return
+	}
+	switch target {
+	case "workflows":
+		s.LeaveWorkflowView()
+	case "newthread":
+		if s.hasReturnableThread() {
+			s.View = "thread"
+		}
+	default:
+		ret := s.NavReturnView
+		s.NavReturnView = ""
+		if ret == "thread" && s.hasReturnableThread() {
+			s.View = "thread"
+		} else if ret == "newthread" {
+			s.View = "newthread"
+		} else {
+			s.View = s.defaultReturnView()
+		}
 	}
 }
 
@@ -1728,10 +1952,15 @@ func (s *AppState) OpenThread(id string) {
 	}
 	prevTh := s.ThreadID
 	if s.View == "workflows" && s.IDEBeforeWf {
-		s.Layout.IDEHidden = false
 		s.IDEBeforeWf = false
+		s.Layout.SetIDEHidden(false)
+		if s.Layout.IsToolVisible(dock.ToolEditor) {
+			s.RestoreEditorSubPaneIfBothClosed()
+		}
+		s.SaveLayout()
 	}
 	s.WfReturnView = ""
+	s.NavReturnView = ""
 	s.ProjectID = target.Project
 	s.View = "thread"
 	target.Unread = false
@@ -1912,6 +2141,7 @@ func (s *AppState) OpenFile(relPath string, line int) {
 	ws.IDE.ActiveFile = relPath
 	s.ForeignFileWS = ""
 	s.EditorCodeCollapsed = false
+	s.EditorLastSubPane = ""
 	if line > 0 {
 		ws.IDE.CursorLine = line
 	}
@@ -1932,7 +2162,7 @@ func (s *AppState) OpenFile(relPath string, line int) {
 		st.GoTo(editor.Pos{Line: line - 1, Col: 0})
 		st.ScrollTo(line - 1)
 	}
-	s.Layout.Activate(dock.ToolEditor, false)
+	s.ActivateTool(dock.ToolEditor, false)
 }
 
 // LocateActiveFile reveals the active editor file inside the Project File Tree
@@ -1945,6 +2175,10 @@ func (s *AppState) LocateActiveFile() {
 		return
 	}
 	s.EditorTreeOpen = true
+	s.EditorLastSubPane = ""
+	if !s.Layout.IsToolVisible(dock.ToolEditor) {
+		s.ActivateTool(dock.ToolEditor, false)
+	}
 	if ws.IDE.OpenDirs == nil {
 		ws.IDE.OpenDirs = map[string]bool{}
 	}
@@ -2153,7 +2387,17 @@ func (s *AppState) SwitchModelByQuery(query string) bool {
 func (s *AppState) SubmitComposer(text string) {
 	text = strings.TrimSpace(text)
 	if text == "" {
-		return
+		hasImg := false
+		for _, ctx := range s.DraftCtx {
+			if ctx.Kind == "img" {
+				hasImg = true
+				break
+			}
+		}
+		if !hasImg {
+			return
+		}
+		text = i18n.L("请查看并分析附加的图片内容", "Please inspect and analyze the attached image(s)")
 	}
 	// Handle Codex / Claude Desktop style slash commands for instant mode, env, effort, and model switching.
 	if strings.HasPrefix(text, "/") {
@@ -2507,6 +2751,12 @@ func (s *AppState) ResolveApproval(threadID, approvalID string, approved, always
 // AddContext attaches a unique ContextRef chip to the composer.
 func (s *AppState) AddContext(ref agent.ContextRef) {
 	for _, existing := range s.DraftCtx {
+		if ref.Kind == "img" && ref.ImagePath != "" {
+			if existing.Kind == "img" && existing.ImagePath == ref.ImagePath {
+				return
+			}
+			continue
+		}
 		if existing.Kind == ref.Kind && existing.Label == ref.Label {
 			return
 		}

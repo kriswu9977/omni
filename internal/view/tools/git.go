@@ -286,7 +286,7 @@ func renderIDEABranchesTree(c *ui.Context, p theme.Palette, s *state.AppState) {
 					} else {
 						s.GitBranchFilter = "HEAD"
 					}
-					s.RefreshGit()
+					s.RefreshGitAsync(true)
 				}
 
 				// Local Branches (with optional '/' prefix grouping)
@@ -337,7 +337,7 @@ func renderIDEABranchesTree(c *ui.Context, p theme.Palette, s *state.AppState) {
 						})
 						if row.Clicked() {
 							s.GitBranchFilter = tag
-							s.RefreshGit()
+							s.RefreshGitAsync(true)
 						}
 					}
 				}
@@ -496,7 +496,7 @@ func renderSingleBranchRow(c *ui.Context, p theme.Palette, s *state.AppState, b 
 		} else {
 			s.GitBranchFilter = b.Name
 		}
-		s.RefreshGit()
+		s.RefreshGitAsync(true)
 	}
 	if row.RightClicked() {
 		openIDEABranchContextMenu(s, b, isRemote, curBranch)
@@ -784,11 +784,11 @@ func renderIDEAGitLogAndDetail(c *ui.Context, p theme.Palette, s *state.AppState
 				items := []state.ContextMenuItem{
 					{Icon: "git-branch", Label: i18n.L("全部分支", "All Branches"), Checked: s.GitBranchFilter == "", OnClick: func() {
 						s.GitBranchFilter = ""
-						s.RefreshGit()
+						s.RefreshGitAsync(true)
 					}},
 					{Icon: "git-commit-horizontal", Label: "HEAD", Checked: s.GitBranchFilter == "HEAD", OnClick: func() {
 						s.GitBranchFilter = "HEAD"
-						s.RefreshGit()
+						s.RefreshGitAsync(true)
 					}},
 					{Sep: true},
 				}
@@ -798,7 +798,7 @@ func renderIDEAGitLogAndDetail(c *ui.Context, p theme.Palette, s *state.AppState
 						Icon: "git-branch", Label: bn, Checked: s.GitBranchFilter == bn,
 						OnClick: func() {
 							s.GitBranchFilter = bn
-							s.RefreshGit()
+							s.RefreshGitAsync(true)
 						},
 					})
 				}
@@ -879,7 +879,7 @@ func renderIDEAGitLogAndDetail(c *ui.Context, p theme.Palette, s *state.AppState
 				s.GitJumpToHead()
 			}
 			if widgets.IconBtn(c, p, "refresh-cw", i18n.L("刷新 Git 日志", "Refresh Git Log"), 22, p.Tx2, false).Clicked() {
-				s.RefreshGit()
+				s.RefreshGitAsync(true)
 				s.Toast("ok", i18n.L("已刷新 Git 日志", "Refreshed Git Log"))
 			}
 			if sel != nil {

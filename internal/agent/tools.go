@@ -78,6 +78,28 @@ func BuiltinTools(readOnly bool) []ToolSpec {
 				"required": []string{"command"},
 			},
 		},
+		{
+			Name:        "update_plan",
+			Description: "Publish or update a structured step-by-step progress checklist shown in the chat UI for multi-step tasks (3+ steps). Always send the full ordered list.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"focus": map[string]any{"type": "string", "description": "Optional concise current-phase summary (3-8 words) shown below the checklist"},
+					"steps": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"text":   map[string]any{"type": "string", "description": "Short imperative step title"},
+								"status": map[string]any{"type": "string", "enum": []string{"todo", "active", "done", "skipped", "failed"}},
+							},
+							"required": []string{"text", "status"},
+						},
+					},
+				},
+				"required": []string{"steps"},
+			},
+		},
 	}
 	if readOnly {
 		return readTools
@@ -313,6 +335,10 @@ func (e *ToolExecutor) Execute(ctx context.Context, call ToolCall) ToolExecResul
 	switch call.Name {
 	case "dispatch_subagent":
 		return e.execDispatchSubagent(ctx, call)
+	case "update_plan", "update_steps":
+		return e.execUpdatePlan(call)
+	case "update_focus":
+		return e.execUpdateFocus(call)
 	case "read_file":
 		return e.execReadFile(ctx, call)
 	case "list_files":
@@ -731,6 +757,54 @@ func splitNonEmptyLines(s string) []string {
 		return nil
 	}
 	return strings.Split(s, "\n")
+}
+
+func (e *ToolExecutor) execUpdatePlan(call ToolCall) ToolExecResult {
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(call.Arguments), &raw); err != nil {
+		return ToolExecResult{Output: "invalid arguments: " + err.Error(), IsError: true, ItemKind: "plan", Title: "update_plan 参数错误"}
+	}
+	steps := parsePlanStepsFromMap(raw)
+	if len(steps) == 0 {
+		return ToolExecResult{Output: "steps must be a non-empty array", IsError: true, ItemKind: "plan", Title: "update_plan"}
+	}
+	done := 0
+	for _, st := range steps {
+		if st.Status == "done" {
+			done++
+		}
+	}
+	evKind := EvItemStarted
+	if done == len(steps) {
+		evKind = EvItemCompleted
+	}
+	focus := strings.TrimSpace(strField(raw, "focus", "status", "summary"))
+	e.emit(Event{
+		Kind:      evKind,
+		ItemID:    "plan_" + firstNonEmptyStr(e.ThreadID, "turn"),
+		ItemKind:  "plan",
+		PlanSteps: steps,
+		Focus:     focus,
+		ResultOK:  true,
+	})
+	return ToolExecResult{
+		Output:      fmt.Sprintf("Plan updated (%d/%d completed)", done, len(steps)),
+		ItemKind:    "plan",
+		Title:       fmt.Sprintf("步骤进度 (%d/%d)", done, len(steps)),
+		ResultBadge: fmt.Sprintf("%d/%d", done, len(steps)),
+	}
+}
+
+func (e *ToolExecutor) execUpdateFocus(call ToolCall) ToolExecResult {
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(call.Arguments), &raw); err != nil {
+		return ToolExecResult{Output: "invalid arguments: " + err.Error(), IsError: true, ItemKind: "focus"}
+	}
+	focus := strings.TrimSpace(strField(raw, "focus", "status", "message", "summary"))
+	if focus != "" {
+		e.emit(Event{Kind: EvFocusUpdated, Focus: focus, Title: focus})
+	}
+	return ToolExecResult{Output: "OK", ItemKind: "focus", Title: focus}
 }
 
 func firstNonEmptyStr(vals ...string) string {

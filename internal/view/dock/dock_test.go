@@ -114,3 +114,108 @@ func TestIDEDisabledAndPerToolToggles(t *testing.T) {
 		t.Fatalf("expected persisted IDEDisabled & DisabledTools[ToolDatabase], got %+v", loaded)
 	}
 }
+
+func TestPanelToggleIndependentDocksAndMutualProtection(t *testing.T) {
+	l := DefaultLayout()
+
+	// 1. Clicking an already-visible SideMain tool toggles it closed and collapses the right pane when no other dock is open.
+	if !l.IsToolVisible(ToolEditor) {
+		t.Fatalf("expected ToolEditor visible by default")
+	}
+	l.Activate(ToolEditor, true)
+	if !l.IDEHidden || l.ActiveTool(SideMain) != "" || l.LastMain != ToolEditor {
+		t.Fatalf("expected second Activate(ToolEditor, true) to close SideMain and hide IDE, got %+v", l)
+	}
+	c := Resolve(Size{1440, 900}, l)
+	if c.IDEW != 0 || c.AgentW != 1440-c.SidebarW-c.StripeW {
+		t.Fatalf("expected Agent to fill full width when IDE collapsed, got %+v", c)
+	}
+	// Re-opening IDE via SetIDEHidden(false) restores LastMain (ToolEditor).
+	l.SetIDEHidden(false)
+	if l.IDEHidden || l.ActiveTool(SideMain) != ToolEditor {
+		t.Fatalf("expected SetIDEHidden(false) to restore LastMain=ToolEditor, got %+v", l)
+	}
+
+	// 2. Closing SideMain while SideBottom is open keeps SideBottom visible at 100% height!
+	l.Activate(ToolTerminal, false)
+	if l.ActiveTool(SideMain) != ToolEditor || l.ActiveTool(SideBottom) != ToolTerminal {
+		t.Fatalf("expected Editor + Terminal both open, got main=%q bottom=%q", l.ActiveTool(SideMain), l.ActiveTool(SideBottom))
+	}
+	l.Activate(ToolEditor, true)
+	if l.IDEHidden || l.ActiveTool(SideMain) != "" || l.ActiveTool(SideBottom) != ToolTerminal {
+		t.Fatalf("expected only SideMain closed while SideBottom stays open, got hidden=%v main=%q bottom=%q", l.IDEHidden, l.ActiveTool(SideMain), l.ActiveTool(SideBottom))
+	}
+	cBottomOnly := Resolve(Size{1440, 900}, l)
+	if cBottomOnly.IDEW <= 0 || cBottomOnly.MainH != 0 || cBottomOnly.BottomH != cBottomOnly.BodyH {
+		t.Fatalf("expected Bottom dock to fill full BodyH when SideMain closed, got %+v", cBottomOnly)
+	}
+	// Closing the remaining SideBottom tool collapses the entire right pane.
+	l.Activate(ToolTerminal, true)
+	if !l.IDEHidden || l.HasAnyDockedOpen() {
+		t.Fatalf("expected IDE hidden once last docked tool closes, got %+v", l)
+	}
+
+	// 3. Clicking a previously-active Bottom tool while IDE is hidden OPENS it instead of clearing it!
+	l.Activate(ToolEditor, false)
+	l.Activate(ToolGit, false)
+	l.SetIDEHidden(true)
+	if l.IsToolVisible(ToolGit) {
+		t.Fatalf("expected ToolGit not visible while IDEHidden=true")
+	}
+	l.Activate(ToolGit, true)
+	if l.IDEHidden || !l.IsToolVisible(ToolGit) {
+		t.Fatalf("expected Activate(ToolGit, true) from hidden IDE to open ToolGit, got hidden=%v bottom=%q", l.IDEHidden, l.ActiveTool(SideBottom))
+	}
+	l.Activate(ToolGit, true)
+	if l.IsToolVisible(ToolGit) {
+		t.Fatalf("expected second Activate(ToolGit, true) while visible to close ToolGit")
+	}
+
+	// 4. SideRight alone and SideBottom + SideRight without SideMain resolve cleanly at wide & narrow widths.
+	l = DefaultLayout()
+	l.MoveTo(ToolGit, SideRight)
+	l.Activate(ToolEditor, true) // close SideMain, leaving only SideRight (ToolGit)
+	if l.IDEHidden || l.ActiveTool(SideRight) != ToolGit || l.ActiveTool(SideMain) != "" {
+		t.Fatalf("expected SideRight only open, got %+v", l)
+	}
+	cRightOnly := Resolve(Size{1440, 900}, l)
+	if cRightOnly.RightW != cRightOnly.IDEW || cRightOnly.RightH != cRightOnly.BodyH || cRightOnly.RightBelowMain {
+		t.Fatalf("expected SideRight to fill full IDE pane when alone, got %+v", cRightOnly)
+	}
+	l.Activate(ToolTerminal, false) // Bottom + Right without Main
+	for _, sz := range []Size{{1440, 900}, {1000, 545}} {
+		cb := Resolve(sz, l)
+		if cb.IDEW <= 0 || cb.BottomH <= 0 || (cb.RightW <= 0 && cb.RightH <= 0) {
+			t.Fatalf("%v: expected Bottom+Right without Main to resolve non-zero bounds, got %+v", sz, cb)
+		}
+		if cb.RightBelowMain && cb.RightH+cb.BottomH > cb.BodyH+0.5 {
+			t.Fatalf("%v: vertical overflow RightH+BottomH=%.1f > BodyH=%.1f", sz, cb.RightH+cb.BottomH, cb.BodyH)
+		}
+	}
+
+	// 5. Mutual collapse protection between Agent and IDE panes & DockedOpenCount.
+	l = DefaultLayout()
+	if l.DockedOpenCount() != 1 {
+		t.Fatalf("expected default DockedOpenCount=1, got %d", l.DockedOpenCount())
+	}
+	l.Activate(ToolTerminal, false)
+	if l.DockedOpenCount() != 2 {
+		t.Fatalf("expected DockedOpenCount=2 with Editor+Terminal, got %d", l.DockedOpenCount())
+	}
+	l.SetIDEHidden(true)
+	l.SetAgentCollapsed(true)
+	if l.IDEHidden || !l.HasAnyDockedOpen() || !l.AgentCollapsed {
+		t.Fatalf("expected SetAgentCollapsed(true) to auto-open IDE pane, got %+v", l)
+	}
+	l.SetIDEHidden(true)
+	if l.AgentCollapsed || !l.IDEHidden {
+		t.Fatalf("expected SetIDEHidden(true) to auto-expand Agent pane, got %+v", l)
+	}
+	// Defensive Resolve invariant even if both flags are forced true manually.
+	l.AgentCollapsed = true
+	l.IDEHidden = true
+	cSafe := Resolve(Size{1440, 900}, l)
+	if cSafe.RailW != 0 || cSafe.AgentW <= 0 || cSafe.IDEW != 0 {
+		t.Fatalf("expected Resolve to prevent blank/duplicate Agent+Rail when both collapsed, got %+v", cSafe)
+	}
+}

@@ -161,7 +161,7 @@ func TitleBar(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Compu
 					}
 					if s.Layout.IsToolEnabled(dock.ToolChanges) {
 						if widgets.IconBtn(c, p, "git-commit-horizontal", i18n.L("提交 (⌘K)", "Commit (⌘K)"), 26, p.Tx2, false).Clicked() {
-							s.Layout.Activate(dock.ToolChanges, false)
+							s.ActivateTool(dock.ToolChanges, false)
 						}
 					}
 					if widgets.IconBtn(c, p, "arrow-up-from-line", i18n.L("推送 (⌘⇧K)", "Push (⌘⇧K)"), 26, p.Tx2, s.Modal == state.ModalGitPush).Clicked() {
@@ -270,47 +270,46 @@ func TitleBar(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Compu
 		}
 
 		// Layout Controls (Sidebar / Agent / Bottom / IDE / Presets)
-		if widgets.IconBtn(c, p, "panel-left", i18n.L("线程侧栏", "Threads Sidebar"), 28, p.Tx2, !s.Layout.AgentCollapsed && !s.Layout.SidebarHidden).Clicked() {
-			if s.Layout.AgentCollapsed {
-				s.Layout.AgentCollapsed = false
-				s.Layout.SidebarHidden = false
-			} else {
-				s.Layout.SidebarHidden = !s.Layout.SidebarHidden
-			}
-			s.SaveLayout()
+		if widgets.IconBtn(c, p, "panel-left", i18n.L("线程侧栏", "Threads Sidebar"), 28, p.Tx2, comp.SidebarW > 0).Clicked() {
+			s.ToggleSidebar()
 		}
+		ideOn := !s.Layout.IDEHidden && s.Layout.HasAnyDockedOpen()
 		if !s.Layout.IDEDisabled {
-			if widgets.IconBtn(c, p, "bot-message-square", i18n.L("Agent 面板", "Agent Panel"), 28, p.Tx2, !s.Layout.AgentCollapsed).Clicked() {
-				s.Layout.AgentCollapsed = !s.Layout.AgentCollapsed
-				s.SaveLayout()
+			if widgets.IconBtn(c, p, "bot-message-square", i18n.L("Agent 面板", "Agent Panel"), 28, p.Tx2, comp.AgentW > 0).Clicked() {
+				s.SetAgentCollapsed(!s.Layout.AgentCollapsed)
 			}
-			bottomOn := !s.Layout.IDEHidden && s.Layout.Active[dock.SideBottom] != "" && !s.Layout.Hidden[dock.SideBottom]
+			bottomOn := !s.Layout.IDEHidden && s.Layout.ActiveTool(dock.SideBottom) != ""
 			if widgets.IconBtn(c, p, "panel-bottom", i18n.L("底部工具窗口", "Bottom Dock"), 28, p.Tx2, bottomOn).Clicked() {
 				if bottomOn {
-					s.Layout.Active[dock.SideBottom] = ""
-				} else {
-					s.Layout.Activate(dock.ToolTerminal, false)
+					s.HideTool(s.Layout.ActiveTool(dock.SideBottom))
+				} else if target := s.Layout.PreferredBottomTool(); target != "" {
+					s.ActivateTool(target, false)
 				}
-				s.SaveLayout()
 			}
-			if widgets.IconBtn(c, p, "panel-right", i18n.L("IDE 面板", "IDE Panel"), 28, p.Tx2, !s.Layout.IDEHidden).Clicked() {
-				s.Layout.IDEHidden = !s.Layout.IDEHidden
-				s.SaveLayout()
+			if widgets.IconBtn(c, p, "panel-right", i18n.L("IDE 面板", "IDE Panel"), 28, p.Tx2, ideOn).Clicked() {
+				s.SetIDEHidden(ideOn)
 			}
 			if widgets.IconBtn(c, p, "layout-template", i18n.L("布局预设", "Layout Presets"), 28, p.Tx2, s.Modal == state.ModalLayoutMenu).Clicked() {
-				s.Modal = state.ModalLayoutMenu
+				if s.Modal == state.ModalLayoutMenu {
+					s.Modal = state.ModalNone
+				} else {
+					s.Modal = state.ModalLayoutMenu
+				}
 			}
 		} else {
-			if widgets.IconBtn(c, p, "folder-tree", i18n.L("显示/隐藏文件与 Git 面板", "Toggle Files & Git Panel"), 28, p.Tx2, !s.Layout.IDEHidden).Clicked() {
-				s.Layout.IDEHidden = !s.Layout.IDEHidden
-				s.SaveLayout()
+			if widgets.IconBtn(c, p, "panel-right", i18n.L("显示/隐藏文件与 Git 面板", "Toggle Files & Git Panel"), 28, p.Tx2, ideOn).Clicked() {
+				s.SetIDEHidden(ideOn)
 			}
 		}
 
 		widgets.VSep(c, p, 18)
 
 		if widgets.IconBtn(c, p, "settings", i18n.L("设置", "Settings"), 28, p.Tx2, s.Modal == state.ModalSettings).Clicked() {
-			s.Modal = state.ModalSettings
+			if s.Modal == state.ModalSettings {
+				s.Modal = state.ModalNone
+			} else {
+				s.Modal = state.ModalSettings
+			}
 		}
 	})
 }
@@ -322,6 +321,7 @@ func Sidebar(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Comput
 	}
 	_, _, unreadInbox := s.Counts()
 
+	c.Key("body-sidebar")
 	ui.Column(c).Width(comp.SidebarW).FillHeight().Background(p.BgSide).
 		BorderWidth(0, 1, 0, 0).BorderColor(p.Line).Shrink(0).Children(func() {
 		// Top Nav
@@ -358,31 +358,17 @@ func Sidebar(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Comput
 			if s.KeymapScheme == "win" {
 				newKbd = "Ctrl+Alt+N"
 			}
-			restoreRightPaneIfFromWf := func() {
-				if s.View == "workflows" && s.IDEBeforeWf {
-					s.Layout.IDEHidden = false
-					s.IDEBeforeWf = false
-				}
-				s.WfReturnView = ""
-			}
 			navRow("newthread", "square-pen", i18n.L("新建线程", "New Thread"), newKbd, 0, func() {
-				restoreRightPaneIfFromWf()
-				s.View = "newthread"
+				s.ToggleNavView("newthread")
 			})
 			navRow("automations", "calendar-clock", i18n.L("自动化", "Automations"), "", unreadInbox, func() {
-				restoreRightPaneIfFromWf()
-				s.View = "automations"
+				s.ToggleNavView("automations")
 			})
 			navRow("workflows", "workflow", i18n.L("工作流", "Workflows"), "", 0, func() {
-				if s.View == "workflows" && !s.WfShowHub && len(s.Workflows) > 0 {
-					s.WfShowHub = true
-					return
-				}
-				s.OpenWorkflowView("", false)
+				s.ToggleNavView("workflows")
 			})
 			navRow("extensions", "sparkles", i18n.L("技能与 MCP", "Skills & MCP"), "", 0, func() {
-				restoreRightPaneIfFromWf()
-				s.View = "extensions"
+				s.ToggleNavView("extensions")
 			})
 		})
 
@@ -616,16 +602,17 @@ func Sidebar(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Comput
 }
 
 // AgentRail renders the 44px collapsed Agent shortcut rail (F-GL-07).
-func AgentRail(c *ui.Context, p theme.Palette, s *state.AppState) {
-	if s.Layout.IDEDisabled || !s.Layout.AgentCollapsed {
+func AgentRail(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Computed) {
+	if comp.RailW <= 0 {
 		return
 	}
 	_, _, unread := s.Counts()
+	c.Key("body-agent-rail")
 	ui.Column(c).Width(dock.AgentRailWidth).FillHeight().Padding(8, 0).Gap(4).
 		Background(p.BgSide).BorderWidth(0, 1, 0, 0).BorderColor(p.Line).
 		AlignItems(ui.Center).Shrink(0).Children(func() {
 		if widgets.IconBtn(c, p, "panel-left-open", "展开 Agent 面板", 32, p.Accent, true).Clicked() {
-			s.Layout.AgentCollapsed = false
+			s.SetAgentCollapsed(false)
 		}
 		ui.Box(c).Size(20, 1).Background(p.Line2).Margin(4, 0)
 
@@ -644,15 +631,14 @@ func AgentRail(c *ui.Context, p theme.Palette, s *state.AppState) {
 				}
 			})
 			if b.Clicked() {
-				s.Layout.AgentCollapsed = false
 				onClick()
 			}
 			widgets.AttachTooltipSide(c, p, b, label, ui.AnchorEnd, ui.AnchorStart)
 		}
-		railBtn("square-pen", i18n.L("新建线程", "New Thread"), 0, func() { s.View = "newthread" })
-		railBtn("calendar-clock", i18n.L("自动化", "Automations"), unread, func() { s.View = "automations" })
-		railBtn("workflow", i18n.L("工作流", "Workflows"), 0, func() { s.View = "workflows" })
-		railBtn("sparkles", i18n.L("技能与 MCP", "Skills & MCP"), 0, func() { s.View = "extensions" })
+		railBtn("square-pen", i18n.L("新建线程", "New Thread"), 0, func() { s.OpenNavView("newthread") })
+		railBtn("calendar-clock", i18n.L("自动化", "Automations"), unread, func() { s.OpenNavView("automations") })
+		railBtn("workflow", i18n.L("工作流", "Workflows"), 0, func() { s.OpenNavView("workflows") })
+		railBtn("sparkles", i18n.L("技能与 MCP", "Skills & MCP"), 0, func() { s.OpenNavView("extensions") })
 
 		// Live threads quick icons
 		var live []*state.Thread
@@ -685,7 +671,7 @@ func AgentRail(c *ui.Context, p theme.Palette, s *state.AppState) {
 					ui.Box(c).Size(8, 8).Radius(4).Background(dotCol).Border(1.5, p.BgSide).Absolute().Bottom(3).Right(3)
 				})
 				if b.Clicked() {
-					s.Layout.AgentCollapsed = false
+					s.SetAgentCollapsed(false)
 					s.OpenThread(t.ID)
 				}
 				widgets.AttachTooltipSide(c, p, b, pr.Name+" · "+t.Title, ui.AnchorEnd, ui.AnchorStart)
@@ -701,6 +687,7 @@ func RightStripe(c *ui.Context, p theme.Palette, s *state.AppState) {
 	if !s.Layout.HasAnyEnabledTool() {
 		return
 	}
+	c.Key("body-right-stripe")
 	ui.Column(c).Width(dock.ToolStripeWidth).FillHeight().Padding(6, 0).Gap(2).
 		Background(p.BgSide).BorderWidth(0, 0, 0, 1).BorderColor(p.Line).
 		AlignItems(ui.Center).Shrink(0).Children(func() {
@@ -709,11 +696,15 @@ func RightStripe(c *ui.Context, p theme.Palette, s *state.AppState) {
 				return
 			}
 			meta := dock.Meta(id)
-			side := s.Layout.SideOf(id)
-			active := !s.Layout.IDEHidden && ((side == dock.SideFloat && s.Layout.FloatOpen[id]) || (side != dock.SideFloat && s.Layout.Active[side] == id && !s.Layout.Hidden[side]))
+			active := s.Layout.IsToolVisible(id)
 			live := (id == dock.ToolDebug && s.DebugActive) || (id == dock.ToolRun && s.HasRunningRunSession())
 
-			b := ui.ButtonBase(c).Size(32, 32).Radius(8).Center().Cursor(ui.CursorPointer).Label(meta.Title)
+			tip := meta.Title
+			if meta.Shortcut != "" {
+				tip += " (" + meta.Shortcut + ")"
+			}
+			c.Key("stripe-" + string(id))
+			b := ui.ButtonBase(c).Size(32, 32).Radius(8).Center().Cursor(ui.CursorPointer).Label(tip)
 			fg := p.Tx2
 			if active {
 				b.Background(p.AccentSoft)
@@ -727,21 +718,23 @@ func RightStripe(c *ui.Context, p theme.Palette, s *state.AppState) {
 			}
 			b.Children(func() {
 				widgets.Icon(c, meta.Icon, 17, fg)
-				if id == dock.ToolChanges && len(s.WorkspaceDiffs()) > 0 {
-					ui.Box(c).Height(14).MinWidth(14).Padding(0, 3).Radius(7).Background(p.Accent).
-						Absolute().Top(1).Right(1).Center().Children(func() {
-						ui.Text(c, fmt.Sprint(len(s.WorkspaceDiffs()))).FontSize(9).FontWeight(600).TextColor(p.White).SingleLine()
-					})
+				if id == dock.ToolChanges {
+					if diffCount := len(s.WorkspaceDiffs()); diffCount > 0 {
+						badgeText := fmt.Sprint(diffCount)
+						if diffCount > 99 {
+							badgeText = "99+"
+						}
+						ui.Box(c).Height(13).MinWidth(14).Padding(0, 3).Radius(6.5).Background(p.Accent).
+							Absolute().Top(0).Right(0).Center().Children(func() {
+							ui.Text(c, badgeText).FontSize(8.5).FontWeight(600).TextColor(p.White).SingleLine()
+						})
+					}
 				} else if live {
 					ui.Box(c).Size(8, 8).Radius(4).Background(p.Green).Absolute().Top(3).Right(3)
 				}
 			})
 			if b.Clicked() {
-				s.Layout.Activate(id, true)
-			}
-			tip := meta.Title
-			if meta.Shortcut != "" {
-				tip += " (" + meta.Shortcut + ")"
+				s.ActivateTool(id, true)
 			}
 			widgets.AttachTooltipSide(c, p, b, tip, ui.AnchorStart, ui.AnchorEnd)
 		}
@@ -779,13 +772,37 @@ func RightStripe(c *ui.Context, p theme.Palette, s *state.AppState) {
 
 		ui.Box(c).Size(20, 1).Background(p.Line2).Margin(4, 0)
 
-		if widgets.IconBtn(c, p, "sparkles", i18n.L("技能与 MCP", "Skills & MCP"), 32, p.Tx2, s.View == "extensions").Clicked() {
-			s.Layout.AgentCollapsed = false
-			s.View = "extensions"
+		stripeAction := func(key, iconName, tip string, active bool, onClick func()) {
+			c.Key(key)
+			b := ui.ButtonBase(c).Size(32, 32).Radius(8).Center().Cursor(ui.CursorPointer).Label(tip)
+			fg := p.Tx2
+			if active {
+				b.Background(p.AccentSoft)
+				fg = p.Accent
+			} else if b.Hovered() {
+				b.Background(p.BgHover)
+				fg = p.Tx
+			}
+			b.Children(func() {
+				widgets.Icon(c, iconName, 16, fg)
+			})
+			if b.Clicked() {
+				onClick()
+			}
+			widgets.AttachTooltipSide(c, p, b, tip, ui.AnchorStart, ui.AnchorEnd)
 		}
-		if widgets.IconBtn(c, p, "keyboard", i18n.L("快捷键速查", "Keymap Cheatsheet"), 32, p.Tx2, s.Modal == state.ModalCheatsheet).Clicked() {
-			s.Modal = state.ModalCheatsheet
-		}
+
+		extOn := !s.Layout.AgentCollapsed && s.View == "extensions"
+		stripeAction("stripe-extensions", "sparkles", i18n.L("技能与 MCP", "Skills & MCP"), extOn, func() {
+			s.ToggleNavView("extensions")
+		})
+		stripeAction("stripe-cheatsheet", "keyboard", i18n.L("快捷键速查", "Keymap Cheatsheet"), s.Modal == state.ModalCheatsheet, func() {
+			if s.Modal == state.ModalCheatsheet {
+				s.Modal = state.ModalNone
+			} else {
+				s.Modal = state.ModalCheatsheet
+			}
+		})
 	})
 }
 
@@ -831,7 +848,7 @@ func StatusBar(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Comp
 				ui.Text(c, label).FontSize(11.5).TextColor(p.Tx2).SingleLine().Ellipsis("…")
 			})
 			if crumb.Clicked() {
-				s.Layout.Activate(dock.ToolEditor, false)
+				s.ActivateTool(dock.ToolEditor, false)
 			}
 		}
 
@@ -889,8 +906,7 @@ func StatusBar(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Comp
 			for _, a := range s.Automations {
 				if a.Enabled {
 					sbBtn(i18n.L("下次自动化", "Next Automation"), p.Tx2, func() {
-						s.Layout.AgentCollapsed = false
-						s.View = "automations"
+						s.OpenNavView("automations")
 					}, func() {
 						widgets.Icon(c, "calendar-clock", 12.5, p.Tx3)
 						ui.Text(c, i18n.L("下次自动化 ", "Next: ")+a.NextText+" · "+a.Name).FontSize(11.5).TextColor(p.Tx2).SingleLine().Ellipsis("…")
@@ -906,14 +922,14 @@ func StatusBar(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Comp
 		if !s.Layout.IDEDisabled {
 			if s.HasRunningRunSession() && s.Layout.IsToolEnabled(dock.ToolRun) {
 				if rs := s.ActiveRunSession(); rs != nil {
-					sbBtn(i18n.L("运行状态", "Running"), p.Green, func() { s.Layout.Activate(dock.ToolRun, false) }, func() {
+					sbBtn(i18n.L("运行状态", "Running"), p.Green, func() { s.ActivateTool(dock.ToolRun, false) }, func() {
 						widgets.Icon(c, "play", 12, p.Green)
 						ui.Text(c, i18n.L("运行中 · ", "Running · ")+rs.ConfigName).FontSize(11.5).TextColor(p.Green).SingleLine().Ellipsis("…")
 					})
 				}
 			}
 			if s.DebugActive && s.Layout.IsToolEnabled(dock.ToolDebug) {
-				sbBtn(i18n.L("调试状态", "Debugger"), p.Green, func() { s.Layout.Activate(dock.ToolDebug, false) }, func() {
+				sbBtn(i18n.L("调试状态", "Debugger"), p.Green, func() { s.ActivateTool(dock.ToolDebug, false) }, func() {
 					widgets.Icon(c, "bug", 12.5, p.Green)
 					ui.Text(c, fmt.Sprintf(i18n.L("调试中 · 行 %d", "Debugging · L%d"), s.DebugLine)).FontSize(11.5).TextColor(p.Green).SingleLine()
 				})

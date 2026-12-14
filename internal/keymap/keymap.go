@@ -55,7 +55,11 @@ var DefaultGoLand = []Binding{
 	// 工具窗口
 	{ID: "tool.editor", Label: "项目 / 编辑器", Category: "工具窗口", Mac: "⌘1", Win: "Alt+1"},
 	{ID: "tool.find", Label: "查找", Category: "工具窗口", Mac: "⌘3", Win: "Alt+3"},
+	{ID: "tool.run", Label: "运行", Category: "工具窗口", Mac: "⌘4", Win: "Alt+4"},
 	{ID: "tool.debug", Label: "调试", Category: "工具窗口", Mac: "⌘5", Win: "Alt+5"},
+	{ID: "tool.ssh", Label: "SSH 远程主机", Category: "工具窗口", Mac: "⌘6", Win: "Alt+6"},
+	{ID: "tool.database", Label: "数据库", Category: "工具窗口", Mac: "⌘7", Win: "Alt+7"},
+	{ID: "tool.http", Label: "HTTP 客户端", Category: "工具窗口", Mac: "⌘8", Win: "Alt+8"},
 	{ID: "tool.git", Label: "Git", Category: "工具窗口", Mac: "⌘9", Win: "Alt+9"},
 	{ID: "tool.changes", Label: "变更 / 审查", Category: "工具窗口", Mac: "⌘0", Win: "Alt+0"},
 	{ID: "tool.terminal", Label: "终端", Category: "工具窗口", Mac: "⌥F12", Win: "Alt+F12"},

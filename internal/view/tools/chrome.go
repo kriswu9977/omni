@@ -31,29 +31,22 @@ func ToolHeader(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Com
 			}
 		}
 		isMax := s.Layout.Maximized == id
-		maxIc := "maximize-2"
-		if isMax {
-			maxIc = "minimize-2"
-		}
-		if widgets.IconBtn(c, p, maxIc, "最大化 / 还原", 24, p.Tx3, isMax).Clicked() {
+		if isMax || s.Layout.DockedOpenCount() > 1 {
+			maxIc := "maximize-2"
 			if isMax {
-				s.Layout.Maximized = ""
-			} else {
-				s.Layout.Maximized = id
+				maxIc = "minimize-2"
+			}
+			if widgets.IconBtn(c, p, maxIc, "最大化 / 还原", 24, p.Tx3, isMax).Clicked() {
+				if isMax {
+					s.Layout.Maximized = ""
+				} else {
+					s.Layout.Maximized = id
+				}
+				s.SaveLayout()
 			}
 		}
 		if widgets.IconBtn(c, p, "minus", "隐藏工具窗口", 24, p.Tx3, false).Clicked() {
-			side := s.Layout.SideOf(id)
-			if s.Layout.Maximized == id {
-				s.Layout.Maximized = ""
-			}
-			if side == dock.SideMain {
-				s.Layout.IDEHidden = true
-			} else if side == dock.SideFloat {
-				s.Layout.FloatOpen[id] = false
-			} else {
-				s.Layout.Active[side] = ""
-			}
+			s.HideTool(id)
 		}
 	})
 }
@@ -65,10 +58,10 @@ func openDockMenu(s *state.AppState, id dock.ToolID) {
 	if !meta.Fixed {
 		items = append(items,
 			state.ContextMenuItem{Header: "移动到停靠区"},
-			state.ContextMenuItem{Icon: "panel-top", Label: "主区域", Checked: cur == dock.SideMain, OnClick: func() { s.Layout.MoveTo(id, dock.SideMain) }},
-			state.ContextMenuItem{Icon: "panel-bottom", Label: "底部停靠区", Checked: cur == dock.SideBottom, OnClick: func() { s.Layout.MoveTo(id, dock.SideBottom) }},
-			state.ContextMenuItem{Icon: "panel-right", Label: "右侧停靠区", Checked: cur == dock.SideRight, OnClick: func() { s.Layout.MoveTo(id, dock.SideRight) }},
-			state.ContextMenuItem{Icon: "app-window", Label: "浮动窗口", Checked: cur == dock.SideFloat, OnClick: func() { s.Layout.MoveTo(id, dock.SideFloat) }},
+			state.ContextMenuItem{Icon: "panel-top", Label: "主区域", Checked: cur == dock.SideMain, OnClick: func() { s.Layout.MoveTo(id, dock.SideMain); s.SaveLayout() }},
+			state.ContextMenuItem{Icon: "panel-bottom", Label: "底部停靠区", Checked: cur == dock.SideBottom, OnClick: func() { s.Layout.MoveTo(id, dock.SideBottom); s.SaveLayout() }},
+			state.ContextMenuItem{Icon: "panel-right", Label: "右侧停靠区", Checked: cur == dock.SideRight, OnClick: func() { s.Layout.MoveTo(id, dock.SideRight); s.SaveLayout() }},
+			state.ContextMenuItem{Icon: "app-window", Label: "浮动窗口", Checked: cur == dock.SideFloat, OnClick: func() { s.Layout.MoveTo(id, dock.SideFloat); s.SaveLayout() }},
 			state.ContextMenuItem{Sep: true},
 		)
 	}
@@ -79,9 +72,11 @@ func openDockMenu(s *state.AppState, id dock.ToolID) {
 			} else {
 				s.Layout.Maximized = id
 			}
+			s.SaveLayout()
 		}},
 		state.ContextMenuItem{Icon: "rotate-ccw", Label: "恢复默认布局", OnClick: func() {
 			s.Layout.ApplyPreset("reset")
+			s.SaveLayout()
 		}},
 	)
 	s.OpenContextMenu(meta.Title+" · 窗口选项", items)

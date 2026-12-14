@@ -24,6 +24,7 @@ func BuildSystemPrompt(workDir string, planMode, readOnly bool, activeSkills []s
 	b.WriteString("- Be concise, accurate, and ground every answer in actual workspace files and tool outputs.\n")
 	b.WriteString("- Prefer targeted minimal edits with edit_file over rewriting whole files.\n")
 	b.WriteString("- Never fabricate file paths, line numbers, or test results.\n")
+	b.WriteString("- For complex or multi-step tasks (3+ distinct steps), call `update_plan` right at the start with the ordered steps (first step `active`, rest `todo`) and a concise `focus` phrase, update `update_plan` as each step finishes (`done` -> next `active`), and mark all steps `done` before the final reply. Skip `update_plan` for simple 1-2 step lookups or direct questions.\n")
 	if readOnly {
 		b.WriteString("- STRICT READ-ONLY MODE: Do NOT modify files or execute mutating commands. Only inspect, analyze, and explain.\n")
 	} else if planMode {
@@ -98,6 +99,14 @@ func FormatUserPrompt(turn UserTurn, workDir string) string {
 		label := ref.Label
 		if label == "" {
 			label = ref.Ref
+		}
+		if ref.Kind == "img" && ref.ImagePath != "" {
+			if ref.Width > 0 && ref.Height > 0 {
+				b.WriteString(fmt.Sprintf("<context kind=\"img\" name=%q path=%q size=\"%dx%d\" />\n", label, ref.ImagePath, ref.Width, ref.Height))
+			} else {
+				b.WriteString(fmt.Sprintf("<context kind=\"img\" name=%q path=%q />\n", label, ref.ImagePath))
+			}
+			continue
 		}
 		if snap != "" {
 			b.WriteString(fmt.Sprintf("<context kind=%q name=%q>\n%s\n</context>\n\n", tag, label, snap))

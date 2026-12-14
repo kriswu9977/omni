@@ -357,11 +357,12 @@ func (s *cliSession) runCLIOnce(tctx context.Context, turnID, prompt, resumeID s
 	s.mu.Unlock()
 
 	parser := &cliStreamParser{
-		session:   s,
-		turnID:    turnID,
-		workDir:   s.opts.Workdir,
-		toolKinds: map[string]cliToolMeta{},
-		seenItems: map[string]bool{},
+		session:        s,
+		turnID:         turnID,
+		workDir:        s.opts.Workdir,
+		toolKinds:      map[string]cliToolMeta{},
+		seenItems:      map[string]bool{},
+		codexReasoning: map[string]string{},
 	}
 
 	// Stream stdout line-by-line (up to 8 MB per JSON line)
@@ -478,12 +479,19 @@ type cliStreamParser struct {
 	workDir        string
 	textItemID     string
 	textStarted    bool
+	textSeq        int
 	emittedAnyText bool
-	streamedDelta  bool // true if deltas already streamed (avoid duplicating full assistant message)
+	streamedText   bool // true if text deltas streamed in current message
+	streamedThink  bool // true if thinking deltas streamed in current message
 	thinkItemID    string
 	thinkStarted   bool
+	thinkSeq       int
 	toolKinds      map[string]cliToolMeta
 	seenItems      map[string]bool
+	codexReasoning map[string]string
+	cliTasks       []PlanStep
+	cliTaskIDs     map[string]int
+	handledTasks   map[string]bool
 	streamErr      string
 }
 
@@ -501,13 +509,29 @@ func (p *cliStreamParser) recordSession(sid string) {
 	}
 }
 
+func (p *cliStreamParser) finishThinking() {
+	if p.thinkStarted {
+		p.session.emit(Event{Kind: EvItemCompleted, TurnID: p.turnID, ItemID: p.thinkItemID, ItemKind: "thinking"})
+		p.thinkStarted = false
+	}
+}
+
+func (p *cliStreamParser) finishText() {
+	if p.textStarted {
+		p.session.emit(Event{Kind: EvItemCompleted, TurnID: p.turnID, ItemID: p.textItemID, ItemKind: "text"})
+		p.textStarted = false
+	}
+}
+
 func (p *cliStreamParser) appendText(delta string) {
 	if delta == "" {
 		return
 	}
+	p.finishThinking()
 	if !p.textStarted {
 		p.textStarted = true
-		p.textItemID = p.turnID + "_cli_text"
+		p.textSeq++
+		p.textItemID = fmt.Sprintf("%s_cli_text_%d", p.turnID, p.textSeq)
 		p.session.emit(Event{Kind: EvItemStarted, TurnID: p.turnID, ItemID: p.textItemID, ItemKind: "text"})
 	}
 	p.emittedAnyText = true
@@ -520,21 +544,42 @@ func (p *cliStreamParser) appendThinking(delta string) {
 	}
 	if !p.thinkStarted {
 		p.thinkStarted = true
-		p.thinkItemID = p.turnID + "_cli_think"
+		p.thinkSeq++
+		p.thinkItemID = fmt.Sprintf("%s_cli_think_%d", p.turnID, p.thinkSeq)
 		p.session.emit(Event{Kind: EvItemStarted, TurnID: p.turnID, ItemID: p.thinkItemID, ItemKind: "thinking"})
 	}
 	p.session.emit(Event{Kind: EvItemDelta, TurnID: p.turnID, ItemID: p.thinkItemID, ItemKind: "thinking", Text: delta})
 }
 
+func (p *cliStreamParser) emitPlanSteps(steps []PlanStep) {
+	if len(steps) == 0 {
+		return
+	}
+	p.finishThinking()
+	allDone := true
+	for _, st := range steps {
+		if st.Status != "done" {
+			allDone = false
+			break
+		}
+	}
+	kind := EvItemStarted
+	if allDone {
+		kind = EvItemCompleted
+	}
+	p.session.emit(Event{
+		Kind:      kind,
+		TurnID:    p.turnID,
+		ItemID:    p.turnID + "_plan",
+		ItemKind:  "plan",
+		PlanSteps: steps,
+		ResultOK:  true,
+	})
+}
+
 func (p *cliStreamParser) finish() {
-	if p.thinkStarted {
-		p.session.emit(Event{Kind: EvItemCompleted, TurnID: p.turnID, ItemID: p.thinkItemID, ItemKind: "thinking"})
-		p.thinkStarted = false
-	}
-	if p.textStarted {
-		p.session.emit(Event{Kind: EvItemCompleted, TurnID: p.turnID, ItemID: p.textItemID, ItemKind: "text"})
-		p.textStarted = false
-	}
+	p.finishThinking()
+	p.finishText()
 }
 
 func (p *cliStreamParser) consumeLine(rawLine string) {
@@ -592,15 +637,16 @@ func (p *cliStreamParser) consumeLine(rawLine string) {
 				}
 				switch strings.ToLower(strField(blk, "type")) {
 				case "text":
-					if !p.streamedDelta {
+					if !p.streamedText {
 						if txt := strField(blk, "text"); txt != "" {
 							p.appendText(txt)
 						}
 					}
 				case "thinking":
-					if !p.streamedDelta {
+					if !p.streamedThink {
 						if th := strField(blk, "thinking", "text"); th != "" {
 							p.appendThinking(th)
+							p.finishThinking()
 						}
 					}
 				case "tool_use":
@@ -611,6 +657,8 @@ func (p *cliStreamParser) consumeLine(rawLine string) {
 				}
 			}
 		}
+		p.streamedText = false
+		p.streamedThink = false
 
 	case "user":
 		// Claude Code emits user message containing tool_result blocks
@@ -638,7 +686,7 @@ func (p *cliStreamParser) consumeLine(rawLine string) {
 		role := strings.ToLower(strField(obj, "role"))
 		if role == "assistant" || role == "model" || role == "" {
 			if txt := strField(obj, "content", "text"); txt != "" {
-				p.streamedDelta = true
+				p.streamedText = true
 				p.appendText(txt)
 			}
 		}
@@ -676,6 +724,15 @@ func (p *cliStreamParser) consumeLine(rawLine string) {
 			p.handleCodexItem(typ, item)
 		}
 
+	case "turn/plan/updated", "turn.plan.updated", "plan.updated":
+		if steps := parsePlanStepsFromMap(obj); len(steps) > 0 {
+			p.emitPlanSteps(steps)
+		} else if params, ok := obj["params"].(map[string]any); ok {
+			if steps := parsePlanStepsFromMap(params); len(steps) > 0 {
+				p.emitPlanSteps(steps)
+			}
+		}
+
 	case "turn.completed":
 		p.emitUsageMap(obj["usage"])
 
@@ -692,11 +749,11 @@ func (p *cliStreamParser) consumeLine(rawLine string) {
 	case "text":
 		if part, ok := obj["part"].(map[string]any); ok {
 			if txt := strField(part, "text"); txt != "" {
-				p.streamedDelta = true
+				p.streamedText = true
 				p.appendText(txt)
 			}
 		} else if txt := strField(obj, "text"); txt != "" {
-			p.streamedDelta = true
+			p.streamedText = true
 			p.appendText(txt)
 		}
 
@@ -753,18 +810,37 @@ func (p *cliStreamParser) handleAGYStepUpdate(su map[string]any) {
 	switch stepType {
 	case "agent_response", "response", "assistant":
 		if th := strField(su, "thinking_delta", "thought_delta", "reasoning_delta"); th != "" {
-			p.streamedDelta = true
+			p.streamedThink = true
 			p.appendThinking(th)
 		}
 		if td := strField(su, "text_delta", "delta", "text"); td != "" {
-			p.streamedDelta = true
+			p.streamedText = true
 			p.appendText(td)
+		}
+		if state == "DONE" {
+			p.finishThinking()
 		}
 
 	case "thinking", "thought", "reasoning":
 		if th := strField(su, "thinking_delta", "thought_delta", "text_delta", "text"); th != "" {
-			p.streamedDelta = true
+			p.streamedThink = true
 			p.appendThinking(th)
+		}
+		if state == "DONE" {
+			p.finishThinking()
+		}
+
+	case "plan", "todo", "steps", "checklist":
+		if steps := parsePlanStepsFromMap(su); len(steps) > 0 {
+			p.emitPlanSteps(steps)
+		}
+		if focus := strings.TrimSpace(strField(su, "focus", "summary")); focus != "" {
+			p.session.emit(Event{Kind: EvFocusUpdated, TurnID: p.turnID, Focus: focus, Title: focus})
+		}
+
+	case "focus", "status":
+		if focus := strings.TrimSpace(strField(su, "focus", "status", "message", "summary", "text")); focus != "" {
+			p.session.emit(Event{Kind: EvFocusUpdated, TurnID: p.turnID, Focus: focus, Title: focus})
 		}
 
 	case "tool", "tool_call":
@@ -810,21 +886,28 @@ func (p *cliStreamParser) handleAnthropicStreamEvent(ev map[string]any) {
 		switch strings.ToLower(strField(delta, "type")) {
 		case "text_delta":
 			if txt := strField(delta, "text"); txt != "" {
-				p.streamedDelta = true
+				p.streamedText = true
 				p.appendText(txt)
 			}
 		case "thinking_delta":
 			if th := strField(delta, "thinking"); th != "" {
-				p.streamedDelta = true
+				p.streamedThink = true
 				p.appendThinking(th)
 			}
 		}
+	case "content_block_stop":
+		p.finishThinking()
 	case "message_start":
+		p.streamedText = false
+		p.streamedThink = false
 		if m, ok := ev["message"].(map[string]any); ok {
 			p.emitUsageMap(m["usage"])
 		}
 	case "message_delta":
 		p.emitUsageMap(ev["usage"])
+	case "message_stop":
+		p.finishThinking()
+		p.finishText()
 	}
 }
 
@@ -841,8 +924,24 @@ func (p *cliStreamParser) handleCodexItem(eventType string, item map[string]any)
 		}
 	case "reasoning":
 		txt := strField(item, "text", "summary")
-		if txt != "" && completed {
-			p.appendThinking(txt)
+		if txt != "" {
+			prev := p.codexReasoning[id]
+			if strings.HasPrefix(txt, prev) {
+				if delta := txt[len(prev):]; delta != "" {
+					p.appendThinking(delta)
+				}
+			} else if txt != prev {
+				p.appendThinking(txt)
+			}
+			p.codexReasoning[id] = txt
+		}
+		if completed {
+			p.finishThinking()
+			delete(p.codexReasoning, id)
+		}
+	case "todo_list", "plan":
+		if steps := parsePlanStepsFromMap(item); len(steps) > 0 {
+			p.emitPlanSteps(steps)
 		}
 	case "command_execution":
 		cmdStr := strField(item, "command")
@@ -896,10 +995,56 @@ func (p *cliStreamParser) emitToolStart(toolID, toolName string, params map[stri
 	if toolID == "" {
 		toolID = fmt.Sprintf("t_%d", time.Now().UnixNano())
 	}
+	lower := strings.ToLower(toolName)
+
+	// Focus / live status updates (e.g. Antigravity `update_focus`): never create an explore block;
+	// update even if a prior streaming frame arrived with empty params!
+	if isFocusToolName(lower) {
+		p.toolKinds[toolID] = cliToolMeta{itemKind: "focus"}
+		if focus := strings.TrimSpace(strField(params, "focus", "status", "message", "summary")); focus != "" {
+			p.session.emit(Event{Kind: EvFocusUpdated, TurnID: p.turnID, Focus: focus, Title: focus})
+		}
+		return
+	}
+
+	// Full-list checklist tools (`TodoWrite`, `update_steps`, `update_plan`, `write_todos`):
+	// Always classify as "plan" (never fall through to "explore" when frame 1 has empty params),
+	// and re-parse on subsequent streaming frames once `steps`/`todos` arrive!
+	if isPlanToolName(lower) {
+		p.toolKinds[toolID] = cliToolMeta{itemID: p.turnID + "_plan", itemKind: "plan"}
+		if steps := parsePlanStepsFromMap(params); len(steps) > 0 {
+			p.finishThinking()
+			p.finishText()
+			p.emitPlanSteps(steps)
+		}
+		if focus := strings.TrimSpace(strField(params, "focus", "summary")); focus != "" {
+			p.session.emit(Event{Kind: EvFocusUpdated, TurnID: p.turnID, Focus: focus, Title: focus})
+		}
+		return
+	}
+
+	// Incremental Claude Code task checklist tools (`TaskCreate` / `TaskUpdate`)
+	if isTaskCreateTool(lower) || isTaskUpdateTool(lower) {
+		p.toolKinds[toolID] = cliToolMeta{itemID: p.turnID + "_plan", itemKind: "plan"}
+		if len(params) > 0 && !p.handledTasks[toolID] {
+			if p.handledTasks == nil {
+				p.handledTasks = map[string]bool{}
+			}
+			p.handledTasks[toolID] = true
+			if isTaskCreateTool(lower) {
+				p.applyCLITaskCreate(params)
+			} else {
+				p.applyCLITaskUpdate(params)
+			}
+		}
+		return
+	}
+
 	if _, exists := p.toolKinds[toolID]; exists {
 		return
 	}
-	lower := strings.ToLower(toolName)
+	p.finishThinking()
+	p.finishText()
 	meta := cliToolMeta{itemID: "cli_" + toolID, itemKind: "explore", title: toolName}
 
 	switch {
@@ -931,6 +1076,9 @@ func (p *cliStreamParser) emitToolStart(toolID, toolName string, params map[stri
 func (p *cliStreamParser) emitToolComplete(toolID, output string, ok bool) {
 	meta, exists := p.toolKinds[toolID]
 	if !exists {
+		return
+	}
+	if meta.itemKind == "plan" || meta.itemKind == "focus" {
 		return
 	}
 	if len(output) > 12*1024 {
@@ -1044,6 +1192,135 @@ func modelHasEffortSuffix(model string) bool {
 		}
 	}
 	return false
+}
+
+func isPlanToolName(lower string) bool {
+	switch lower {
+	case "todowrite", "todo_write", "update_steps", "update_plan", "write_todos", "set_plan":
+		return true
+	}
+	return strings.Contains(lower, "todowrite") || strings.Contains(lower, "update_steps") || strings.Contains(lower, "update_plan")
+}
+
+func isFocusToolName(lower string) bool {
+	switch lower {
+	case "update_focus", "set_focus", "update_status":
+		return true
+	}
+	return strings.Contains(lower, "update_focus")
+}
+
+func isTaskCreateTool(lower string) bool {
+	return lower == "taskcreate" || lower == "task_create"
+}
+
+func isTaskUpdateTool(lower string) bool {
+	return lower == "taskupdate" || lower == "task_update"
+}
+
+func (p *cliStreamParser) applyCLITaskCreate(params map[string]any) {
+	title := strings.TrimSpace(firstNonEmptyStr(strField(params, "subject", "title", "content", "text", "activeForm", "description")))
+	if title == "" {
+		return
+	}
+	if p.cliTaskIDs == nil {
+		p.cliTaskIDs = map[string]int{}
+	}
+	status := normalizePlanStatus(strField(params, "status", "state"))
+	idx := len(p.cliTasks)
+	p.cliTasks = append(p.cliTasks, PlanStep{Text: title, Status: status})
+	idKey := firstNonEmptyStr(strField(params, "taskId", "task_id", "id"), fmt.Sprintf("%d", idx+1))
+	p.cliTaskIDs[idKey] = idx
+	p.finishThinking()
+	p.finishText()
+	snapshot := append([]PlanStep(nil), p.cliTasks...)
+	p.emitPlanSteps(snapshot)
+}
+
+func (p *cliStreamParser) applyCLITaskUpdate(params map[string]any) {
+	if len(p.cliTasks) == 0 {
+		return
+	}
+	idKey := strings.TrimSpace(strField(params, "taskId", "task_id", "id"))
+	idx := -1
+	if idKey != "" && p.cliTaskIDs != nil {
+		if found, ok := p.cliTaskIDs[idKey]; ok {
+			idx = found
+		}
+	}
+	if idx < 0 && idKey != "" {
+		var num int
+		if _, err := fmt.Sscanf(idKey, "%d", &num); err == nil && num >= 1 && num <= len(p.cliTasks) {
+			idx = num - 1
+		}
+	}
+	if idx < 0 || idx >= len(p.cliTasks) {
+		return
+	}
+	rawStatus := strings.ToLower(strings.TrimSpace(strField(params, "status", "state")))
+	if rawStatus == "deleted" || rawStatus == "removed" {
+		p.cliTasks[idx].Status = "skipped"
+	} else if rawStatus != "" {
+		p.cliTasks[idx].Status = normalizePlanStatus(rawStatus)
+	}
+	if nextTitle := strings.TrimSpace(strField(params, "subject", "title", "content", "text")); nextTitle != "" {
+		p.cliTasks[idx].Text = nextTitle
+	}
+	snapshot := append([]PlanStep(nil), p.cliTasks...)
+	p.emitPlanSteps(snapshot)
+}
+
+func parsePlanStepsFromMap(m map[string]any) []PlanStep {
+	if m == nil {
+		return nil
+	}
+	var rawList []any
+	for _, key := range []string{"todos", "steps", "items", "tasks", "plan"} {
+		if arr, ok := m[key].([]any); ok && len(arr) > 0 {
+			rawList = arr
+			break
+		}
+	}
+	if len(rawList) == 0 {
+		return nil
+	}
+	out := make([]PlanStep, 0, len(rawList))
+	for _, raw := range rawList {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, PlanStep{Text: strings.TrimSpace(s), Status: "todo"})
+			}
+			continue
+		}
+		text := firstNonEmptyStr(strField(item, "content", "title", "text", "step", "label", "activeForm"))
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		status := normalizePlanStatus(strField(item, "status", "state"))
+		if completed, hasBool := item["completed"].(bool); hasBool && status == "todo" {
+			if completed {
+				status = "done"
+			}
+		}
+		out = append(out, PlanStep{Text: strings.TrimSpace(text), Status: status})
+	}
+	return out
+}
+
+func normalizePlanStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "done", "completed", "complete", "finished", "success":
+		return "done"
+	case "active", "in_progress", "in-progress", "running", "working":
+		return "active"
+	case "skipped", "skip", "canceled", "cancelled":
+		return "skipped"
+	case "failed", "error":
+		return "failed"
+	default:
+		return "todo"
+	}
 }
 
 func agyEffortFlag(e Effort) string {

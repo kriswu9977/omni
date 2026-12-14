@@ -39,6 +39,8 @@ func renderPage(c *ui.Context, p theme.Palette, s *state.AppState, id, query str
 		renderMCPPage(c, p, s)
 	case "computeruse":
 		renderComputerUsePage(c, p, s)
+	case "voice":
+		renderVoicePage(c, p, s)
 	case "usage":
 		renderUsagePage(c, p, s)
 	case "git":
@@ -315,8 +317,7 @@ func renderLayoutPage(c *ui.Context, p theme.Palette, s *state.AppState) {
 						{ID: "0", Label: i18n.L("收起", "Collapsed")},
 					}, false)
 					if next != cur {
-						s.Layout.AgentCollapsed = (next == "0")
-						s.SaveLayout()
+						s.SetAgentCollapsed(next == "0")
 					}
 				})
 		}
@@ -325,7 +326,7 @@ func renderLayoutPage(c *ui.Context, p theme.Palette, s *state.AppState) {
 			next := widgets.ToggleSwitch(c, p, on, i18n.L("线程侧栏", "Thread sidebar"))
 			if next != on {
 				if next && s.Layout.AgentCollapsed {
-					s.Layout.AgentCollapsed = false
+					s.SetAgentCollapsed(false)
 				}
 				s.Layout.SidebarHidden = !next
 				s.SaveLayout()

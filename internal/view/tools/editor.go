@@ -110,21 +110,19 @@ func EditorView(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Com
 	}
 	ui.Column(c).Fill().Background(p.BgPanel).Children(func() {
 		ToolHeader(c, p, s, comp, dock.ToolEditor, "folder-tree", headerTitle, sub, func() {
-			if widgets.IconBtn(c, p, "panel-left", i18n.L("显示/隐藏文件树", "Toggle Project Tree"), 24, p.Tx2, s.EditorTreeOpen).Clicked() {
-				s.EditorTreeOpen = !s.EditorTreeOpen
-				if !s.EditorTreeOpen && s.EditorCodeCollapsed {
-					s.EditorCodeCollapsed = false
-				}
+			treeIcon := "folder"
+			if s.EditorTreeOpen {
+				treeIcon = "folder-open"
+			}
+			if widgets.IconBtn(c, p, treeIcon, i18n.L("显示/隐藏文件树", "Toggle Project Tree"), 24, p.Tx2, s.EditorTreeOpen).Clicked() {
+				s.ToggleEditorTree()
 			}
 			codeTip := i18n.L("收起文件内容区", "Collapse File Viewer")
 			if s.EditorCodeCollapsed {
 				codeTip = i18n.L("展开文件内容区", "Expand File Viewer")
 			}
-			if widgets.IconBtn(c, p, "panel-right", codeTip, 24, p.Tx2, !s.EditorCodeCollapsed).Clicked() {
-				s.EditorCodeCollapsed = !s.EditorCodeCollapsed
-				if s.EditorCodeCollapsed && !s.EditorTreeOpen {
-					s.EditorTreeOpen = true
-				}
+			if widgets.IconBtn(c, p, "file-code", codeTip, 24, p.Tx2, !s.EditorCodeCollapsed).Clicked() {
+				s.ToggleEditorCode()
 			}
 			if !s.Layout.IDEDisabled {
 				if widgets.IconBtn(c, p, "list-tree", i18n.L("文件结构 (⌘F12)", "File Structure (⌘F12)"), 24, p.Tx2, false).Clicked() {
@@ -147,145 +145,144 @@ func EditorView(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Com
 
 		renderCodeArea := func() {
 			// Right Editor Area (.ed-main)
-			ui.Column(c).Fill().Background(p.BgCode).MinWidth(160).Children(func() {
-				// Tabs bar (34px)
+			ui.Column(c).Fill().Background(p.BgCode).MinWidth(140).Children(func() {
+				// Tabs bar (34px): horizontally scrollable tab strip + sticky right action cluster
 				ui.Row(c).Height(34).FillWidth().Background(p.BgPanel).
 					BorderWidth(0, 0, 1, 0).BorderColor(p.Line).AlignItems(ui.Stretch).Shrink(0).Children(func() {
-					for _, rel := range ws.IDE.OpenFiles {
-						fp := rel
-						active := fp == ws.IDE.ActiveFile
-						tab := ui.ButtonBase(c).Height(34).Padding(0, 8, 0, 10).
-							BorderWidth(0, 1, 0, 0).BorderColor(p.Line).
-							AlignItems(ui.Center).Gap(6).Cursor(ui.CursorPointer).Label("标签 " + filepath.Base(fp))
-						fg := p.Tx2
-						if active {
-							tab.Background(p.BgCode).BorderWidth(0, 1, 2, 0).BorderColor(p.Accent)
-							fg = p.Tx
-						} else if tab.Hovered() {
-							tab.Background(p.BgHover)
-						}
-						tab.Children(func() {
-							ext := filepath.Ext(fp)
-							if ws.IDE.PinnedFiles != nil && ws.IDE.PinnedFiles[fp] {
-								widgets.Icon(c, "pin", 11.5, p.Accent)
-							}
-							if active && s.ForeignFileWS != "" {
-								widgets.Icon(c, "eye", 13, p.Yellow)
-							}
-							widgets.Icon(c, fileIconName(fp), 13.5, p.FileIconColor(ext))
-							ui.Text(c, filepath.Base(fp)).FontSize(12).TextColor(fg).SingleLine()
-							if isDiffFile(s, fp) {
-								ui.Box(c).Size(6, 6).Radius(3).Background(p.Accent).Shrink(0)
-							}
-							x := ui.ButtonBase(c).Size(16, 16).Radius(4).Center().Cursor(ui.CursorPointer).Label("关闭 " + filepath.Base(fp))
-							if x.Hovered() {
-								x.Background(p.BgActive)
-							}
-							x.Children(func() { widgets.Icon(c, "x", 11, p.Tx3) })
-							if x.Clicked() {
-								closeTab(ws, fp)
-								if ws.IDE.ActiveFile == "" {
+					ui.ScrollHorizontal(c).Grow(1).FillHeight().MinWidth(0).Children(func() {
+						ui.Row(c).FillHeight().AlignItems(ui.Stretch).Children(func() {
+							for _, rel := range ws.IDE.OpenFiles {
+								fp := rel
+								active := fp == ws.IDE.ActiveFile
+								tab := ui.ButtonBase(c).Height(34).Padding(0, 8, 0, 10).Shrink(0).
+									BorderWidth(0, 1, 0, 0).BorderColor(p.Line).
+									AlignItems(ui.Center).Gap(6).Cursor(ui.CursorPointer).Label("标签 " + filepath.Base(fp))
+								fg := p.Tx2
+								if active {
+									tab.Background(p.BgCode).BorderWidth(0, 1, 2, 0).BorderColor(p.Accent)
+									fg = p.Tx
+								} else if tab.Hovered() {
+									tab.Background(p.BgHover)
+								}
+								tab.Children(func() {
+									ext := filepath.Ext(fp)
+									if ws.IDE.PinnedFiles != nil && ws.IDE.PinnedFiles[fp] {
+										widgets.Icon(c, "pin", 11.5, p.Accent)
+									}
+									if active && s.ForeignFileWS != "" {
+										widgets.Icon(c, "eye", 13, p.Yellow)
+									}
+									widgets.Icon(c, fileIconName(fp), 13.5, p.FileIconColor(ext))
+									ui.Text(c, filepath.Base(fp)).FontSize(12).TextColor(fg).SingleLine()
+									if isDiffFile(s, fp) {
+										ui.Box(c).Size(6, 6).Radius(3).Background(p.Accent).Shrink(0)
+									}
+									x := ui.ButtonBase(c).Size(16, 16).Radius(4).Center().Cursor(ui.CursorPointer).Label("关闭 " + filepath.Base(fp))
+									if x.Hovered() {
+										x.Background(p.BgActive)
+									}
+									x.Children(func() { widgets.Icon(c, "x", 11, p.Tx3) })
+									if x.Clicked() {
+										closeTab(ws, fp)
+										if ws.IDE.ActiveFile == "" {
+											s.ForeignFileWS = ""
+										}
+									}
+								})
+								if tab.Clicked() {
+									ws.IDE.ActiveFile = fp
 									s.ForeignFileWS = ""
+									s.EnsureEditorState(proj.ID, fp)
+								}
+								if tab.RightClicked() {
+									target := fp
+									pinned := ws.IDE.PinnedFiles != nil && ws.IDE.PinnedFiles[target]
+									pinLbl := "固定标签页"
+									if pinned {
+										pinLbl = "取消固定标签页"
+									}
+									s.OpenContextMenu("标签 · "+filepath.Base(target), []state.ContextMenuItem{
+										{Icon: "x", Label: "关闭", OnClick: func() { closeTab(ws, target) }},
+										{Icon: "x-circle", Label: "关闭其他标签页", OnClick: func() {
+											var kept []string
+											for _, f := range ws.IDE.OpenFiles {
+												if f == target || (ws.IDE.PinnedFiles != nil && ws.IDE.PinnedFiles[f]) {
+													kept = append(kept, f)
+												}
+											}
+											ws.IDE.OpenFiles = kept
+											ws.IDE.ActiveFile = target
+										}},
+										{Icon: "arrow-right-to-line", Label: "关闭右侧标签页", OnClick: func() {
+											var kept []string
+											found := false
+											for _, f := range ws.IDE.OpenFiles {
+												if !found || (ws.IDE.PinnedFiles != nil && ws.IDE.PinnedFiles[f]) {
+													kept = append(kept, f)
+												}
+												if f == target {
+													found = true
+												}
+											}
+											ws.IDE.OpenFiles = kept
+										}},
+										{Icon: "trash-2", Label: "关闭全部未固定标签页", OnClick: func() {
+											var kept []string
+											for _, f := range ws.IDE.OpenFiles {
+												if ws.IDE.PinnedFiles != nil && ws.IDE.PinnedFiles[f] {
+													kept = append(kept, f)
+												}
+											}
+											ws.IDE.OpenFiles = kept
+											if len(kept) > 0 {
+												ws.IDE.ActiveFile = kept[0]
+											} else {
+												ws.IDE.ActiveFile = ""
+											}
+										}},
+										{Sep: true},
+										{Icon: "pin", Label: pinLbl, Checked: pinned, OnClick: func() {
+											if ws.IDE.PinnedFiles == nil {
+												ws.IDE.PinnedFiles = map[string]bool{}
+											}
+											ws.IDE.PinnedFiles[target] = !pinned
+										}},
+										{Icon: "copy", Label: i18n.L("复制相对路径", "Copy Relative Path"), OnClick: func() {
+											c.WriteClipboard(target)
+											s.Toast("ok", i18n.L("已复制路径：", "Copied path: ")+target)
+										}},
+										{Icon: "copy", Label: i18n.L("复制绝对路径", "Copy Absolute Path"), Disabled: proj.Path == "", OnClick: func() {
+											full := filepath.Join(proj.Path, filepath.FromSlash(target))
+											c.WriteClipboard(full)
+											s.Toast("ok", i18n.L("已复制路径：", "Copied path: ")+full)
+										}},
+										{Icon: "locate-fixed", Label: i18n.L("在项目目录树中定位", "Select in Project View"), OnClick: func() {
+											ws.IDE.ActiveFile = target
+											s.LocateActiveFile()
+										}},
+										{Icon: "folder-open", Label: i18n.L("在 Finder 中显示", "Reveal in Finder"), Disabled: proj.Path == "", OnClick: func() {
+											s.RevealInFinder(target)
+										}},
+										{Sep: true},
+										{Icon: "history", Label: i18n.L("查看文件 Git 历史", "Show Git History"), OnClick: func() {
+											s.ShowFileGitHistory(target)
+										}},
+										{Icon: "git-compare", Label: i18n.L("在变更视图中查看差异", "Show Diff in Changes"), Disabled: !isDiffFile(s, target), OnClick: func() {
+											s.DiffSelected = target
+											s.Layout.Activate(dock.ToolChanges, false)
+										}},
+									})
 								}
 							}
 						})
-						if tab.Clicked() {
-							ws.IDE.ActiveFile = fp
-							s.ForeignFileWS = ""
-							s.EnsureEditorState(proj.ID, fp)
-						}
-						if tab.RightClicked() {
-							target := fp
-							pinned := ws.IDE.PinnedFiles != nil && ws.IDE.PinnedFiles[target]
-							pinLbl := "固定标签页"
-							if pinned {
-								pinLbl = "取消固定标签页"
-							}
-							s.OpenContextMenu("标签 · "+filepath.Base(target), []state.ContextMenuItem{
-								{Icon: "x", Label: "关闭", OnClick: func() { closeTab(ws, target) }},
-								{Icon: "x-circle", Label: "关闭其他标签页", OnClick: func() {
-									var kept []string
-									for _, f := range ws.IDE.OpenFiles {
-										if f == target || (ws.IDE.PinnedFiles != nil && ws.IDE.PinnedFiles[f]) {
-											kept = append(kept, f)
-										}
-									}
-									ws.IDE.OpenFiles = kept
-									ws.IDE.ActiveFile = target
-								}},
-								{Icon: "arrow-right-to-line", Label: "关闭右侧标签页", OnClick: func() {
-									var kept []string
-									found := false
-									for _, f := range ws.IDE.OpenFiles {
-										if !found || (ws.IDE.PinnedFiles != nil && ws.IDE.PinnedFiles[f]) {
-											kept = append(kept, f)
-										}
-										if f == target {
-											found = true
-										}
-									}
-									ws.IDE.OpenFiles = kept
-								}},
-								{Icon: "trash-2", Label: "关闭全部未固定标签页", OnClick: func() {
-									var kept []string
-									for _, f := range ws.IDE.OpenFiles {
-										if ws.IDE.PinnedFiles != nil && ws.IDE.PinnedFiles[f] {
-											kept = append(kept, f)
-										}
-									}
-									ws.IDE.OpenFiles = kept
-									if len(kept) > 0 {
-										ws.IDE.ActiveFile = kept[0]
-									} else {
-										ws.IDE.ActiveFile = ""
-									}
-								}},
-								{Sep: true},
-								{Icon: "pin", Label: pinLbl, Checked: pinned, OnClick: func() {
-									if ws.IDE.PinnedFiles == nil {
-										ws.IDE.PinnedFiles = map[string]bool{}
-									}
-									ws.IDE.PinnedFiles[target] = !pinned
-								}},
-								{Icon: "copy", Label: i18n.L("复制相对路径", "Copy Relative Path"), OnClick: func() {
-									c.WriteClipboard(target)
-									s.Toast("ok", i18n.L("已复制路径：", "Copied path: ")+target)
-								}},
-								{Icon: "copy", Label: i18n.L("复制绝对路径", "Copy Absolute Path"), Disabled: proj.Path == "", OnClick: func() {
-									full := filepath.Join(proj.Path, filepath.FromSlash(target))
-									c.WriteClipboard(full)
-									s.Toast("ok", i18n.L("已复制路径：", "Copied path: ")+full)
-								}},
-								{Icon: "locate-fixed", Label: i18n.L("在项目目录树中定位", "Select in Project View"), OnClick: func() {
-									ws.IDE.ActiveFile = target
-									s.LocateActiveFile()
-								}},
-								{Icon: "folder-open", Label: i18n.L("在 Finder 中显示", "Reveal in Finder"), Disabled: proj.Path == "", OnClick: func() {
-									s.RevealInFinder(target)
-								}},
-								{Sep: true},
-								{Icon: "history", Label: i18n.L("查看文件 Git 历史", "Show Git History"), OnClick: func() {
-									s.ShowFileGitHistory(target)
-								}},
-								{Icon: "git-compare", Label: i18n.L("在变更视图中查看差异", "Show Diff in Changes"), Disabled: !isDiffFile(s, target), OnClick: func() {
-									s.DiffSelected = target
-									s.Layout.Activate(dock.ToolChanges, false)
-								}},
-							})
-						}
-					}
-					ui.Spacer(c)
-					ui.Row(c).Padding(0, 6).AlignItems(ui.Center).Gap(2).Shrink(0).Children(func() {
-						if ws.IDE.ActiveFile != "" {
+					})
+					if ws.IDE.ActiveFile != "" && !s.EditorTreeOpen {
+						ui.Row(c).Padding(0, 6).AlignItems(ui.Center).Gap(2).BorderWidth(0, 0, 0, 1).BorderColor(p.Line).Shrink(0).Children(func() {
 							if widgets.IconBtn(c, p, "locate-fixed", i18n.L("在文件树中定位当前文件", "Select Opened File in Project Tree"), 24, p.Tx2, s.TreeLocatedFile == ws.IDE.ActiveFile && s.TreeLocatedFile != "").Clicked() {
 								s.LocateActiveFile()
 							}
-						}
-						if widgets.IconBtn(c, p, "arrow-right-to-line", i18n.L("收起代码编辑区（仅显示文件树）", "Collapse Code Editor Area"), 24, p.Tx2, false).Clicked() {
-							s.EditorCodeCollapsed = true
-							s.EditorTreeOpen = true
-						}
-					})
+						})
+					}
 				})
 
 				// Breadcrumbs (26px) + Detect executable methods & IDEA/GoLand gutter nav markers
@@ -332,6 +329,9 @@ func EditorView(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Com
 							ui.Text(c, seg).FontSize(11.5).TextColor(col).SingleLine()
 						}
 						ui.Spacer(c)
+						if state.IsMarkdownFile(activeFile) {
+							renderMarkdownControls(c, p, s, comp)
+						}
 						// Live syntax error counter badge right in breadcrumb bar (hidden when IDE disabled)
 						if !s.Layout.IDEDisabled && !isExternalSrc && s.DiagErrCount > 0 {
 							eb := ui.ButtonBase(c).Height(19).Padding(0, 6).Radius(4).Background(p.Red.Alpha(0.16)).
@@ -954,12 +954,13 @@ func EditorView(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Com
 						winW, winH := c.Size()
 						ideLeft := winW - comp.IDEW - comp.StripeW
 						codeLeft := ideLeft
-						if s.EditorTreeOpen && comp.IDEW >= 420 {
+						if s.EditorTreeOpen {
+							maxTreeW := max(float32(120), comp.IDEW-160)
 							tw := s.EditorTreeW
 							if tw <= 0 {
-								tw = min(float32(250), max(float32(190), comp.IDEW*0.34))
+								tw = min(float32(250), max(float32(150), comp.IDEW*0.34))
 							}
-							codeLeft += tw
+							codeLeft += min(max(tw, float32(120)), maxTreeW)
 						}
 						s.EditorCodeLeftX = ideLeft
 						caretY := float32(42+34+32+26) + float32(ed.LineTop(pos.Line)-ed.ScrollY()) + 22
@@ -1003,7 +1004,8 @@ func EditorView(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Com
 							})
 						}
 
-						edHost := ui.Row(c).Grow(1).FillWidth().Clip()
+						renderSourceEditor := func() {
+							edHost := ui.Row(c).Grow(1).FillWidth().Clip()
 						edHost.Children(func() {
 							// IDEA / GoLand Gutter Icon Strip: Run/Debug (▶) + Go to Implementation (↓) + Go to Super (↑)
 							showRunGutter := len(fileRunnables) > 0 && (s.Layout.IsToolEnabled(dock.ToolRun) || s.Layout.IsToolEnabled(dock.ToolDebug))
@@ -1118,6 +1120,12 @@ func EditorView(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Com
 						if edHost.RightClicked() && s.Modal != state.ModalContextMenu {
 							openEditorContextMenu(max(1, ws.IDE.CursorLine), max(0, ws.IDE.CursorCol))
 						}
+						}
+						if state.IsMarkdownFile(activeFile) {
+							renderMarkdownBody(c, p, s, comp, proj.ID, activeFile, ed, renderSourceEditor)
+						} else {
+							renderSourceEditor()
+						}
 					}
 				} else {
 					ui.Column(c).Grow(1).Center().Gap(8).Children(func() {
@@ -1212,42 +1220,47 @@ func EditorView(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Com
 		}
 
 		// Compose File Tree & Code Editor Area: independently collapsible + draggable splitter when both visible
-		showTree := s.EditorTreeOpen && (comp.IDEW >= 420 || s.EditorCodeCollapsed)
+		showTree := s.EditorTreeOpen
 		showCode := !s.EditorCodeCollapsed
 		switch {
 		case showTree && showCode:
+			maxTreeW := max(float32(120), comp.IDEW-160)
 			if s.EditorTreeW <= 0 {
-				s.EditorTreeW = min(float32(250), max(float32(190), comp.IDEW*0.34))
+				s.EditorTreeW = min(float32(250), max(float32(150), comp.IDEW*0.34))
 			}
-			sp := ui.Split(c, &s.EditorTreeW, func() {
+			treeW := min(max(s.EditorTreeW, float32(120)), maxTreeW)
+			sp := ui.Split(c, &treeW, func() {
 				renderFileTree(c, p, s, proj, ws, 0)
 			}, renderCodeArea).Grow(1).FillWidth()
 			if sp.Changed() {
-				if s.EditorTreeW < 150 {
-					s.EditorTreeW = 150
+				if treeW < 120 {
+					treeW = 120
 				}
-				if s.EditorTreeW > 460 {
-					s.EditorTreeW = 460
+				if treeW > min(float32(460), maxTreeW) {
+					treeW = min(float32(460), maxTreeW)
 				}
+				s.EditorTreeW = treeW
 			}
 		case showTree && !showCode:
-			// Code editor collapsed -> File Tree fills the panel + slim right-edge expand rail
-			ui.Row(c).Grow(1).FillWidth().AlignItems(ui.Stretch).Children(func() {
-				ui.Box(c).Grow(1).FillHeight().MinWidth(0).Children(func() {
-					renderFileTree(c, p, s, proj, ws, 0)
-				})
-				ui.Column(c).Width(26).FillHeight().Padding(6, 0).Gap(6).Background(p.BgSide).
-					BorderWidth(0, 0, 0, 1).BorderColor(p.Line).AlignItems(ui.Center).Shrink(0).Children(func() {
-					if widgets.IconBtn(c, p, "panel-right", i18n.L("展开代码编辑区", "Expand Code Editor Area"), 20, p.Accent, false).Clicked() {
-						s.EditorCodeCollapsed = false
+			ui.Box(c).Grow(1).FillWidth().Children(func() {
+				renderFileTree(c, p, s, proj, ws, 0)
+			})
+		case !showTree && showCode:
+			ui.Box(c).Grow(1).FillWidth().Children(renderCodeArea)
+		default:
+			// Fallback if both sub-panes are closed while ToolEditor stays mounted
+			ui.Column(c).Grow(1).FillWidth().Center().Gap(10).Padding(24).Children(func() {
+				widgets.Icon(c, "folder-tree", 24, p.Tx3)
+				ui.Text(c, i18n.L("文件树与内容区均已收起", "Project Tree & File Viewer Collapsed")).FontSize(13).FontWeight(600).TextColor(p.Tx2)
+				ui.Row(c).Gap(8).Children(func() {
+					if widgets.Btn(c, p, widgets.BtnDefault, 26, "folder-open", i18n.L("展开文件树", "Show File Tree"), "").Clicked() {
+						s.ToggleEditorTree()
 					}
-					if len(ws.IDE.OpenFiles) > 0 {
-						ui.Text(c, fmt.Sprint(len(ws.IDE.OpenFiles))).Font("monospace").FontSize(10).TextColor(p.Tx3)
+					if widgets.Btn(c, p, widgets.BtnPrimary, 26, "file-code", i18n.L("展开文件内容", "Show File Viewer"), "").Clicked() {
+						s.ToggleEditorCode()
 					}
 				})
 			})
-		default:
-			ui.Box(c).Grow(1).FillWidth().Children(renderCodeArea)
 		}
 	})
 }
@@ -1741,6 +1754,7 @@ func renderFileTree(c *ui.Context, p theme.Palette, s *state.AppState, proj *sta
 				exclFilter := func(rel, name string) bool {
 					return s.IsExcludedInTree(rel, name) && !s.FileTreeShowExcluded
 				}
+				exclKey := fmt.Sprintf("%v|%s", s.FileTreeShowExcluded, strings.Join(s.FileTreeExcluded, "\x00"))
 
 				if proj.DiskBacked && proj.Path != "" {
 					var walkDisk func(relDir string, depth int)
@@ -1755,7 +1769,7 @@ func renderFileTree(c *ui.Context, p theme.Palette, s *state.AppState, proj *sta
 								isRoot, isTestRoot := state.IsJavaSourceRoot(e.RelPath)
 								if isRoot && pkgMode != "dir" {
 									if renderDirRow(e.Name, e.RelPath, depth, false, !isTestRoot, isTestRoot, excl) {
-										pkgs := state.BuildJavaPackageTree(proj, e.RelPath, pkgMode == "flat", exclFilter)
+										pkgs := state.CachedJavaPackageTree(proj, e.RelPath, pkgMode == "flat", exclKey, exclFilter)
 										renderJavaPkgs(pkgs, depth+1)
 										// Also render any loose files directly inside source root
 										for _, se := range proj.ReadDir(e.RelPath) {
@@ -1797,7 +1811,7 @@ func renderFileTree(c *ui.Context, p theme.Palette, s *state.AppState, proj *sta
 								isRoot, isTestRoot := state.IsJavaSourceRoot(nd.FullPath)
 								if isRoot && pkgMode != "dir" {
 									if renderDirRow(nd.Name, nd.FullPath, depth, false, !isTestRoot, isTestRoot, excl) {
-										pkgs := state.BuildJavaPackageTree(proj, nd.FullPath, pkgMode == "flat", exclFilter)
+										pkgs := state.CachedJavaPackageTree(proj, nd.FullPath, pkgMode == "flat", exclKey, exclFilter)
 										renderJavaPkgs(pkgs, depth+1)
 									}
 									continue
@@ -1813,75 +1827,75 @@ func renderFileTree(c *ui.Context, p theme.Palette, s *state.AppState, proj *sta
 					walk(nodes, 0)
 				}
 
-			// Attached other-project workspaces at bottom of file tree (F-WS-24)
-			if th := s.ActiveThread(); th != nil && len(th.Attached) > 0 {
-				ui.Box(c).Height(1).FillWidth().Background(p.Line).Margin(8, 8)
-				ui.Text(c, "附加的工作区").FontSize(10.5).FontWeight(600).TextColor(p.Tx3).Padding(2, 10, 4, 10)
-				for _, att := range th.Attached {
-					a := att
-					aws := s.Workspaces[a.Workspace]
-					if aws == nil {
-						continue
-					}
-					var aproj *state.Project
-					for _, pr := range s.Projects {
-						if pr.ID == aws.Project {
-							aproj = pr
-							break
+				// Attached other-project workspaces at bottom of file tree (F-WS-24)
+				if th := s.ActiveThread(); th != nil && len(th.Attached) > 0 {
+					ui.Box(c).Height(1).FillWidth().Background(p.Line).Margin(8, 8)
+					ui.Text(c, "附加的工作区").FontSize(10.5).FontWeight(600).TextColor(p.Tx3).Padding(2, 10, 4, 10)
+					for _, att := range th.Attached {
+						a := att
+						aws := s.Workspaces[a.Workspace]
+						if aws == nil {
+							continue
 						}
-					}
-					if aproj == nil {
-						continue
-					}
-					modeLbl, modeCol := "只读", p.Yellow
-					if a.Mode == "rw" {
-						modeLbl, modeCol = "可写", p.Green
-					}
-					ui.Row(c).Height(25).FillWidth().Padding(0, 8, 0, 10).Gap(5).AlignItems(ui.Center).Children(func() {
-						widgets.Icon(c, "link-2", 12.5, p.Tx3)
-						ui.Text(c, aproj.Name).FontSize(12).FontWeight(600).TextColor(p.Tx2).SingleLine().Ellipsis("…").Grow(1)
-						widgets.Chip(c, p, "", modeLbl, modeCol, modeCol.Alpha(0.14))
-					})
-					apaths := make([]string, 0, len(aproj.Files))
-					for k := range aproj.Files {
-						apaths = append(apaths, k)
-					}
-					sort.Strings(apaths)
-					for _, fp := range apaths {
-						rel := fp
-						frow := ui.ButtonBase(c).Height(23).FillWidth().Padding(0, 8, 0, 24).
-							AlignItems(ui.Center).Gap(5).Cursor(ui.CursorPointer).Label("附加文件 " + rel)
-						if frow.Hovered() {
-							frow.Background(p.BgHover)
-						}
-						frow.Children(func() {
-							widgets.Icon(c, fileIconName(rel), 12.5, p.FileIconColor(filepath.Ext(rel)))
-							ui.Text(c, filepath.Base(rel)).FontSize(12).TextColor(p.Tx3).SingleLine().Ellipsis("…").Grow(1)
-						})
-						if frow.Clicked() {
-							s.ForeignFileWS = a.Workspace
-							s.EnsureEditorState(aproj.ID, rel)
-							if ws.IDE != nil {
-								found := false
-								for _, of := range ws.IDE.OpenFiles {
-									if of == rel {
-										found = true
-										break
-									}
-								}
-								if !found {
-									ws.IDE.OpenFiles = append(ws.IDE.OpenFiles, rel)
-								}
-								ws.IDE.ActiveFile = rel
+						var aproj *state.Project
+						for _, pr := range s.Projects {
+							if pr.ID == aws.Project {
+								aproj = pr
+								break
 							}
-							// Ensure EditorStates maps active project key too so editor.View renders content
-							if ed := s.EnsureEditorState(aproj.ID, rel); ed != nil {
-								s.EditorStates[proj.ID+":"+rel] = ed
+						}
+						if aproj == nil {
+							continue
+						}
+						modeLbl, modeCol := "只读", p.Yellow
+						if a.Mode == "rw" {
+							modeLbl, modeCol = "可写", p.Green
+						}
+						ui.Row(c).Height(25).FillWidth().Padding(0, 8, 0, 10).Gap(5).AlignItems(ui.Center).Children(func() {
+							widgets.Icon(c, "link-2", 12.5, p.Tx3)
+							ui.Text(c, aproj.Name).FontSize(12).FontWeight(600).TextColor(p.Tx2).SingleLine().Ellipsis("…").Grow(1)
+							widgets.Chip(c, p, "", modeLbl, modeCol, modeCol.Alpha(0.14))
+						})
+						apaths := make([]string, 0, len(aproj.Files))
+						for k := range aproj.Files {
+							apaths = append(apaths, k)
+						}
+						sort.Strings(apaths)
+						for _, fp := range apaths {
+							rel := fp
+							frow := ui.ButtonBase(c).Height(23).FillWidth().Padding(0, 8, 0, 24).
+								AlignItems(ui.Center).Gap(5).Cursor(ui.CursorPointer).Label("附加文件 " + rel)
+							if frow.Hovered() {
+								frow.Background(p.BgHover)
+							}
+							frow.Children(func() {
+								widgets.Icon(c, fileIconName(rel), 12.5, p.FileIconColor(filepath.Ext(rel)))
+								ui.Text(c, filepath.Base(rel)).FontSize(12).TextColor(p.Tx3).SingleLine().Ellipsis("…").Grow(1)
+							})
+							if frow.Clicked() {
+								s.ForeignFileWS = a.Workspace
+								s.EnsureEditorState(aproj.ID, rel)
+								if ws.IDE != nil {
+									found := false
+									for _, of := range ws.IDE.OpenFiles {
+										if of == rel {
+											found = true
+											break
+										}
+									}
+									if !found {
+										ws.IDE.OpenFiles = append(ws.IDE.OpenFiles, rel)
+									}
+									ws.IDE.ActiveFile = rel
+								}
+								// Ensure EditorStates maps active project key too so editor.View renders content
+								if ed := s.EnsureEditorState(aproj.ID, rel); ed != nil {
+									s.EditorStates[proj.ID+":"+rel] = ed
+								}
 							}
 						}
 					}
 				}
-			}
 			})
 		})
 	})

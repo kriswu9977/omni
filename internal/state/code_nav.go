@@ -510,7 +510,7 @@ func (s *AppState) JumpToLineSpec(spec string) bool {
 		}
 	}
 	s.NavigateTo(ws.IDE.ActiveFile, line, col)
-	s.Layout.Activate(dock.ToolEditor, false)
+	s.ActivateTool(dock.ToolEditor, false)
 	return true
 }
 

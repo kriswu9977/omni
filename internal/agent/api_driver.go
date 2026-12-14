@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -247,11 +248,12 @@ func (s *apiSession) Send(ctx context.Context, turn UserTurn) error {
 		OnEvent:       s.emit,
 	}
 
+	userImages := collectTurnImageAttachments(turn)
 	var err error
 	if s.cfg.NormalizedProtocol() == "anthropic" {
-		err = s.runAnthropicLoop(tctx, turnID, sysPrompt, userPrompt, readOnly, execTool)
+		err = s.runAnthropicLoop(tctx, turnID, sysPrompt, userPrompt, userImages, readOnly, execTool)
 	} else {
-		err = s.runOpenAILoop(tctx, turnID, sysPrompt, userPrompt, readOnly, execTool)
+		err = s.runOpenAILoop(tctx, turnID, sysPrompt, userPrompt, userImages, readOnly, execTool)
 	}
 
 	status := "done"
@@ -294,7 +296,35 @@ type oaiStepResp struct {
 	OutputTok int64
 }
 
-func (s *apiSession) runOpenAILoop(ctx context.Context, turnID, sysPrompt, userPrompt string, readOnly bool, execTool *ToolExecutor) error {
+type turnImageAttachment struct {
+	MimeType string
+	Base64   string
+}
+
+func collectTurnImageAttachments(turn UserTurn) []turnImageAttachment {
+	const maxImgBytes = 8 * 1024 * 1024
+	var out []turnImageAttachment
+	for _, ref := range turn.Contexts {
+		if ref.Kind != "img" || strings.TrimSpace(ref.ImagePath) == "" {
+			continue
+		}
+		raw, err := os.ReadFile(ref.ImagePath)
+		if err != nil || len(raw) == 0 || len(raw) > maxImgBytes {
+			continue
+		}
+		mime := strings.TrimSpace(ref.MimeType)
+		if mime == "" {
+			mime = "image/png"
+		}
+		out = append(out, turnImageAttachment{
+			MimeType: mime,
+			Base64:   base64.StdEncoding.EncodeToString(raw),
+		})
+	}
+	return out
+}
+
+func (s *apiSession) runOpenAILoop(ctx context.Context, turnID, sysPrompt, userPrompt string, images []turnImageAttachment, readOnly bool, execTool *ToolExecutor) error {
 	msgs := make([]oaiMessage, 0, len(s.opts.History)+4)
 	if sysPrompt != "" {
 		msgs = append(msgs, oaiMessage{Role: "system", Content: sysPrompt})
@@ -309,7 +339,19 @@ func (s *apiSession) runOpenAILoop(ctx context.Context, turnID, sysPrompt, userP
 		}
 		msgs = append(msgs, oaiMessage{Role: role, Content: h.Text})
 	}
-	msgs = append(msgs, oaiMessage{Role: "user", Content: userPrompt})
+	if len(images) > 0 {
+		parts := make([]map[string]any, 0, len(images)+1)
+		parts = append(parts, map[string]any{"type": "text", "text": userPrompt})
+		for _, img := range images {
+			parts = append(parts, map[string]any{
+				"type":      "image_url",
+				"image_url": map[string]any{"url": fmt.Sprintf("data:%s;base64,%s", img.MimeType, img.Base64)},
+			})
+		}
+		msgs = append(msgs, oaiMessage{Role: "user", Content: parts})
+	} else {
+		msgs = append(msgs, oaiMessage{Role: "user", Content: userPrompt})
+	}
 
 	tools := s.collectLoopTools(readOnly)
 	useTools := len(tools) > 0
@@ -452,8 +494,10 @@ func (s *apiSession) streamOpenAIStep(ctx context.Context, turnID string, step i
 		var full struct {
 			Choices []struct {
 				Message struct {
-					Content   string        `json:"content"`
-					ToolCalls []oaiToolCall `json:"tool_calls"`
+					Content          string        `json:"content"`
+					ReasoningContent string        `json:"reasoning_content"`
+					Reasoning        string        `json:"reasoning"`
+					ToolCalls        []oaiToolCall `json:"tool_calls"`
 				} `json:"message"`
 			} `json:"choices"`
 			Usage struct {
@@ -468,11 +512,26 @@ func (s *apiSession) streamOpenAIStep(ctx context.Context, turnID string, step i
 		out.OutputTok = full.Usage.CompletionTokens
 		if len(full.Choices) > 0 {
 			m := full.Choices[0].Message
-			if m.Content != "" {
-				out.Text = m.Content
+			reason := firstNonEmptyStr(m.ReasoningContent, m.Reasoning)
+			content := m.Content
+			if reason == "" && strings.Contains(content, "<think>") {
+				var sp thinkTagSplitter
+				t1, c1 := sp.Feed(content)
+				t2, c2 := sp.Flush()
+				reason = t1 + t2
+				content = strings.TrimLeft(c1+c2, "\r\n")
+			}
+			if reason != "" {
+				out.Thinking = reason
+				s.emit(Event{Kind: EvItemStarted, TurnID: turnID, ItemID: thinkItemID, ItemKind: "thinking"})
+				s.emit(Event{Kind: EvItemDelta, TurnID: turnID, ItemID: thinkItemID, ItemKind: "thinking", Text: reason})
+				s.emit(Event{Kind: EvItemCompleted, TurnID: turnID, ItemID: thinkItemID, ItemKind: "thinking", Text: reason})
+			}
+			if content != "" {
+				out.Text = content
 				s.emit(Event{Kind: EvItemStarted, TurnID: turnID, ItemID: textItemID, ItemKind: "text"})
-				s.emit(Event{Kind: EvItemDelta, TurnID: turnID, ItemID: textItemID, ItemKind: "text", Text: m.Content})
-				s.emit(Event{Kind: EvItemCompleted, TurnID: turnID, ItemID: textItemID, ItemKind: "text", Text: m.Content})
+				s.emit(Event{Kind: EvItemDelta, TurnID: turnID, ItemID: textItemID, ItemKind: "text", Text: content})
+				s.emit(Event{Kind: EvItemCompleted, TurnID: turnID, ItemID: textItemID, ItemKind: "text", Text: content})
 			}
 			for i, tc := range m.ToolCalls {
 				id := firstNonEmptyStr(tc.ID, fmt.Sprintf("call_%d_%d", step, i))
@@ -485,6 +544,40 @@ func (s *apiSession) streamOpenAIStep(ctx context.Context, turnID string, step i
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	var textBuf, thinkBuf strings.Builder
+	var tagSplit thinkTagSplitter
+	emitThinkTok := func(tok string) {
+		if tok == "" {
+			return
+		}
+		if !thinkStarted {
+			thinkStarted = true
+			s.emit(Event{Kind: EvItemStarted, TurnID: turnID, ItemID: thinkItemID, ItemKind: "thinking"})
+		}
+		thinkBuf.WriteString(tok)
+		s.emit(Event{Kind: EvItemDelta, TurnID: turnID, ItemID: thinkItemID, ItemKind: "thinking", Text: tok})
+	}
+	finishThinkIfOpen := func() {
+		if thinkStarted {
+			thinkStarted = false
+			s.emit(Event{Kind: EvItemCompleted, TurnID: turnID, ItemID: thinkItemID, ItemKind: "thinking", Text: thinkBuf.String()})
+		}
+	}
+	emitTextTok := func(tok string) {
+		if tok == "" {
+			return
+		}
+		finishThinkIfOpen()
+		if !textStarted {
+			tok = strings.TrimLeft(tok, "\r\n")
+			if tok == "" {
+				return
+			}
+			textStarted = true
+			s.emit(Event{Kind: EvItemStarted, TurnID: turnID, ItemID: textItemID, ItemKind: "text"})
+		}
+		textBuf.WriteString(tok)
+		s.emit(Event{Kind: EvItemDelta, TurnID: turnID, ItemID: textItemID, ItemKind: "text", Text: tok})
+	}
 
 	for sc.Scan() {
 		if ctx.Err() != nil {
@@ -532,20 +625,12 @@ func (s *apiSession) streamOpenAIStep(ctx context.Context, turnID string, step i
 		d := chunk.Choices[0].Delta
 		reasonTok := firstNonEmptyStr(d.ReasoningContent, d.Reasoning)
 		if reasonTok != "" {
-			if !thinkStarted {
-				thinkStarted = true
-				s.emit(Event{Kind: EvItemStarted, TurnID: turnID, ItemID: thinkItemID, ItemKind: "thinking"})
-			}
-			thinkBuf.WriteString(reasonTok)
-			s.emit(Event{Kind: EvItemDelta, TurnID: turnID, ItemID: thinkItemID, ItemKind: "thinking", Text: reasonTok})
+			emitThinkTok(reasonTok)
 		}
 		if d.Content != "" {
-			if !textStarted {
-				textStarted = true
-				s.emit(Event{Kind: EvItemStarted, TurnID: turnID, ItemID: textItemID, ItemKind: "text"})
-			}
-			textBuf.WriteString(d.Content)
-			s.emit(Event{Kind: EvItemDelta, TurnID: turnID, ItemID: textItemID, ItemKind: "text", Text: d.Content})
+			tTok, cTok := tagSplit.Feed(d.Content)
+			emitThinkTok(tTok)
+			emitTextTok(cTok)
 		}
 		for _, tc := range d.ToolCalls {
 			p := tcMap[tc.Index]
@@ -567,11 +652,12 @@ func (s *apiSession) streamOpenAIStep(ctx context.Context, turnID string, step i
 	if err := sc.Err(); err != nil {
 		return out, err
 	}
+	ftTok, fcTok := tagSplit.Flush()
+	emitThinkTok(ftTok)
+	emitTextTok(fcTok)
 	out.Thinking = thinkBuf.String()
 	out.Text = textBuf.String()
-	if thinkStarted {
-		s.emit(Event{Kind: EvItemCompleted, TurnID: turnID, ItemID: thinkItemID, ItemKind: "thinking", Text: out.Thinking})
-	}
+	finishThinkIfOpen()
 	if textStarted {
 		s.emit(Event{Kind: EvItemCompleted, TurnID: turnID, ItemID: textItemID, ItemKind: "text", Text: out.Text})
 	}
@@ -607,7 +693,7 @@ type antMessage struct {
 	Content any    `json:"content"`
 }
 
-func (s *apiSession) runAnthropicLoop(ctx context.Context, turnID, sysPrompt, userPrompt string, readOnly bool, execTool *ToolExecutor) error {
+func (s *apiSession) runAnthropicLoop(ctx context.Context, turnID, sysPrompt, userPrompt string, images []turnImageAttachment, readOnly bool, execTool *ToolExecutor) error {
 	msgs := make([]antMessage, 0, len(s.opts.History)+4)
 	for _, h := range s.opts.History {
 		if strings.TrimSpace(h.Text) == "" {
@@ -619,17 +705,42 @@ func (s *apiSession) runAnthropicLoop(ctx context.Context, turnID, sysPrompt, us
 		}
 		msgs = append(msgs, antMessage{Role: role, Content: h.Text})
 	}
-	msgs = append(msgs, antMessage{Role: "user", Content: userPrompt})
+	if len(images) > 0 {
+		parts := make([]map[string]any, 0, len(images)+1)
+		for _, img := range images {
+			parts = append(parts, map[string]any{
+				"type": "image",
+				"source": map[string]any{
+					"type":       "base64",
+					"media_type": img.MimeType,
+					"data":       img.Base64,
+				},
+			})
+		}
+		parts = append(parts, map[string]any{"type": "text", "text": userPrompt})
+		msgs = append(msgs, antMessage{Role: "user", Content: parts})
+	} else {
+		msgs = append(msgs, antMessage{Role: "user", Content: userPrompt})
+	}
 
 	tools := s.collectLoopTools(readOnly)
+	allowThinking := anthropicThinkingBudget(s.opts.Effort) > 0
 
 	for step := 0; step < s.maxSteps; step++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		res, rawBlocks, err := s.streamAnthropicStep(ctx, turnID, step, sysPrompt, msgs, tools)
+		res, rawBlocks, err := s.streamAnthropicStep(ctx, turnID, step, sysPrompt, msgs, tools, allowThinking)
 		if err != nil {
-			return err
+			// If an Anthropic-compatible proxy/model rejects the extended thinking field with HTTP 400, retry cleanly without it.
+			lowErr := strings.ToLower(err.Error())
+			if allowThinking && strings.Contains(err.Error(), "400") && (strings.Contains(lowErr, "thinking") || strings.Contains(lowErr, "budget")) {
+				allowThinking = false
+				res, rawBlocks, err = s.streamAnthropicStep(ctx, turnID, step, sysPrompt, msgs, tools, false)
+			}
+			if err != nil {
+				return err
+			}
 		}
 		if res.InputTok > 0 || res.OutputTok > 0 {
 			s.emit(Event{Kind: EvUsageReported, TurnID: turnID, InputTok: res.InputTok, OutputTok: res.OutputTok})
@@ -673,16 +784,39 @@ func (s *apiSession) runAnthropicLoop(ctx context.Context, turnID, sysPrompt, us
 	return ErrMaxSteps
 }
 
-func (s *apiSession) streamAnthropicStep(ctx context.Context, turnID string, step int, sysPrompt string, msgs []antMessage, tools []ToolSpec) (oaiStepResp, []map[string]any, error) {
+func anthropicThinkingBudget(e Effort) int {
+	switch strings.ToLower(strings.TrimSpace(string(e))) {
+	case "中", "medium", "med":
+		return 2048
+	case "高", "high":
+		return 4096
+	case "极高", "xhigh", "max", "highest":
+		return 8192
+	default:
+		return 0
+	}
+}
+
+func (s *apiSession) streamAnthropicStep(ctx context.Context, turnID string, step int, sysPrompt string, msgs []antMessage, tools []ToolSpec, enableThinking bool) (oaiStepResp, []map[string]any, error) {
 	model := s.opts.Model
 	if model == "" && len(s.cfg.Models) > 0 {
 		model = s.cfg.Models[0].ID
 	}
+	maxTokens := 4096
 	reqBody := map[string]any{
 		"model":      model,
-		"max_tokens": 4096,
+		"max_tokens": maxTokens,
 		"stream":     true,
 		"messages":   msgs,
+	}
+	if enableThinking {
+		if budget := anthropicThinkingBudget(s.opts.Effort); budget > 0 {
+			reqBody["max_tokens"] = budget + 4096
+			reqBody["thinking"] = map[string]any{
+				"type":          "enabled",
+				"budget_tokens": budget,
+			}
+		}
 	}
 	if sysPrompt != "" {
 		reqBody["system"] = sysPrompt
@@ -723,11 +857,12 @@ func (s *apiSession) streamAnthropicStep(ctx context.Context, turnID string, ste
 	}
 
 	type antBlockState struct {
-		kind     string // "text" | "thinking" | "tool_use"
-		itemID   string
-		toolID   string
-		toolName string
-		buf      strings.Builder
+		kind      string // "text" | "thinking" | "tool_use"
+		itemID    string
+		toolID    string
+		toolName  string
+		signature string
+		buf       strings.Builder
 	}
 	blocks := map[int]*antBlockState{}
 	var out oaiStepResp
@@ -768,6 +903,7 @@ func (s *apiSession) streamAnthropicStep(ctx context.Context, turnID string, ste
 				Type        string `json:"type"`
 				Text        string `json:"text"`
 				Thinking    string `json:"thinking"`
+				Signature   string `json:"signature"`
 				PartialJSON string `json:"partial_json"`
 			} `json:"delta"`
 			Error *struct {
@@ -827,6 +963,10 @@ func (s *apiSession) streamAnthropicStep(ctx context.Context, turnID string, ste
 					bs.buf.WriteString(ev.Delta.Thinking)
 					s.emit(Event{Kind: EvItemDelta, TurnID: turnID, ItemID: bs.itemID, ItemKind: "thinking", Text: ev.Delta.Thinking})
 				}
+			case "signature_delta":
+				if ev.Delta.Signature != "" {
+					bs.signature += ev.Delta.Signature
+				}
 			case "input_json_delta":
 				bs.buf.WriteString(ev.Delta.PartialJSON)
 			}
@@ -860,7 +1000,15 @@ func (s *apiSession) streamAnthropicStep(ctx context.Context, turnID string, ste
 			out.Text += txt
 			rawBlocks = append(rawBlocks, map[string]any{"type": "text", "text": txt})
 		case "thinking":
-			out.Thinking += bs.buf.String()
+			thTxt := bs.buf.String()
+			out.Thinking += thTxt
+			if bs.signature != "" {
+				rawBlocks = append(rawBlocks, map[string]any{
+					"type":      "thinking",
+					"thinking":  thTxt,
+					"signature": bs.signature,
+				})
+			}
 		case "tool_use":
 			args := strings.TrimSpace(bs.buf.String())
 			if args == "" {
@@ -893,6 +1041,71 @@ func (s *apiSession) collectLoopTools(readOnly bool) []ToolSpec {
 		tools = append(tools, DispatchSubagentTool(s.opts.Subagents))
 	}
 	return tools
+}
+
+// thinkTagSplitter separates inline <think>...</think> reasoning segments emitted by
+// DeepSeek-R1 / Qwen / Ollama OpenAI-compatible streams across arbitrary chunk boundaries.
+type thinkTagSplitter struct {
+	inThink bool
+	pending string
+}
+
+func (sp *thinkTagSplitter) Feed(chunk string) (thinkOut, textOut string) {
+	if chunk == "" {
+		return "", ""
+	}
+	buf := sp.pending + chunk
+	sp.pending = ""
+	var th, tx strings.Builder
+	const openTag, closeTag = "<think>", "</think>"
+	for len(buf) > 0 {
+		if !sp.inThink {
+			if idx := strings.Index(buf, openTag); idx >= 0 {
+				tx.WriteString(buf[:idx])
+				buf = buf[idx+len(openTag):]
+				sp.inThink = true
+				continue
+			}
+			// Hold back a potential partial "<think>" prefix at chunk tail.
+			hold := partialSuffixLen(buf, openTag)
+			tx.WriteString(buf[:len(buf)-hold])
+			sp.pending = buf[len(buf)-hold:]
+			break
+		}
+		if idx := strings.Index(buf, closeTag); idx >= 0 {
+			th.WriteString(buf[:idx])
+			buf = buf[idx+len(closeTag):]
+			sp.inThink = false
+			continue
+		}
+		hold := partialSuffixLen(buf, closeTag)
+		th.WriteString(buf[:len(buf)-hold])
+		sp.pending = buf[len(buf)-hold:]
+		break
+	}
+	return th.String(), tx.String()
+}
+
+func (sp *thinkTagSplitter) Flush() (thinkOut, textOut string) {
+	rem := sp.pending
+	sp.pending = ""
+	if rem == "" {
+		return "", ""
+	}
+	if sp.inThink {
+		return rem, ""
+	}
+	return "", rem
+}
+
+func partialSuffixLen(s, tag string) int {
+	maxCheck := min(len(s), len(tag)-1)
+	for n := maxCheck; n > 0; n-- {
+		if strings.HasSuffix(s, tag[:n]) {
+			return n
+		}
+	}
+	return 0
 }
 
 // execToolCallsSmart runs tool calls sequentially by default, EXCEPT when multiple `dispatch_subagent`

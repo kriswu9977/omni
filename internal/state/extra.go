@@ -138,6 +138,7 @@ func (s *AppState) openFileNoNav(relPath string, line int) {
 	}
 	s.ForeignFileWS = ""
 	s.EditorCodeCollapsed = false
+	s.EditorLastSubPane = ""
 	ws.IDE.ActiveFile = relPath
 	if line > 0 {
 		ws.IDE.CursorLine = line
@@ -147,7 +148,7 @@ func (s *AppState) openFileNoNav(relPath string, line int) {
 		ed.GoTo(editor.Pos{Line: line - 1, Col: 0})
 		ed.ScrollTo(line - 1)
 	}
-	s.Layout.Activate(dock.ToolEditor, false)
+	s.ActivateTool(dock.ToolEditor, false)
 }
 
 // WorkspaceDiffs returns the uncommitted diffs belonging to the currently active workspace (F-CH-12).

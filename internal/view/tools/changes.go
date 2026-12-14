@@ -338,13 +338,28 @@ func renderChangesTree(c *ui.Context, p theme.Palette, s *state.AppState) {
 					}
 
 				default: // "dir"
-					paths := make([]string, len(diffs))
-					byPath := map[string]*state.DiffFile{}
-					for i, d := range diffs {
-						paths[i] = d.Path
+					byPath := make(map[string]*state.DiffFile, len(diffs))
+					var h uint64 = 14695981039346656037
+					for _, d := range diffs {
 						byPath[d.Path] = d
+						for j := 0; j < len(d.Path); j++ {
+							h ^= uint64(d.Path[j])
+							h *= 1099511628211
+						}
+						h ^= 0xff
+						h *= 1099511628211
 					}
-					tree := state.BuildFileTree(paths)
+					cacheKey := fmt.Sprintf("%s|%s|%d|%x", s.Win.Workspace, s.ChangesThreadFilter, len(diffs), h)
+					tree := s.ChangesTreeCache
+					if s.ChangesTreeCacheKey != cacheKey || tree == nil {
+						paths := make([]string, len(diffs))
+						for i, d := range diffs {
+							paths[i] = d.Path
+						}
+						tree = state.BuildFileTree(paths)
+						s.ChangesTreeCacheKey = cacheKey
+						s.ChangesTreeCache = tree
+					}
 					var walk func(nodes []*state.CompactedTreeNode, depth int)
 					walk = func(nodes []*state.CompactedTreeNode, depth int) {
 						for _, nd := range nodes {

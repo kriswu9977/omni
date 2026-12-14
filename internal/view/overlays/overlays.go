@@ -145,6 +145,8 @@ func Render(c *ui.Context, p theme.Palette, s *state.AppState) {
 		fileOpModal(c, p, s)
 	case state.ModalNewSSHHost:
 		newSSHHostModal(c, p, s)
+	case state.ModalImagePreview:
+		imagePreviewModal(c, p, s)
 	}
 
 	renderToasts(c, p, s)
@@ -372,7 +374,7 @@ func switcherModal(c *ui.Context, p theme.Palette, s *state.AppState) {
 							}
 						})
 						if b.Clicked() {
-							s.Layout.Activate(t.ID, false)
+							s.ActivateTool(t.ID, false)
 							s.Modal = state.ModalNone
 						}
 					}
@@ -860,10 +862,10 @@ func branchPopupModal(c *ui.Context, p theme.Palette, s *state.AppState) {
 							widgets.HSep(c, p)
 							menuBtn("list-filter", i18n.L("在 Git 日志中筛选此分支", "Show Only This Branch in Git Log"), false, false, false, func() {
 								s.GitBranchFilter = b.Name
-								s.RefreshGit()
+								s.RefreshGitAsync(true)
 								s.Modal = state.ModalNone
 								s.BranchSubTarget = ""
-								s.Layout.Activate(dock.ToolGit, false)
+								s.ActivateTool(dock.ToolGit, false)
 							})
 							menuBtn("pencil", i18n.L("重命名…", "Rename…"), false, false, false, func() {
 								s.RenameBranchFrom = b.Name
@@ -946,10 +948,10 @@ func branchPopupModal(c *ui.Context, p theme.Palette, s *state.AppState) {
 							widgets.HSep(c, p)
 							menuBtn("list-filter", i18n.L("在 Git 日志中筛选", "Filter in Git Log"), false, false, false, func() {
 								s.GitBranchFilter = r.Name
-								s.RefreshGit()
+								s.RefreshGitAsync(true)
 								s.Modal = state.ModalNone
 								s.BranchSubTarget = ""
-								s.Layout.Activate(dock.ToolGit, false)
+								s.ActivateTool(dock.ToolGit, false)
 							})
 						}
 					})
@@ -1389,7 +1391,7 @@ func projectWorkspaceModal(c *ui.Context, p theme.Palette, s *state.AppState) {
 							})
 							if row.Clicked() {
 								s.SwitchWorkspace(w.ID)
-								s.RefreshGit()
+								s.RefreshGitAsync(true)
 								s.Modal = state.ModalNone
 							}
 						}
@@ -4067,43 +4069,62 @@ func renderToasts(c *ui.Context, p theme.Palette, s *state.AppState) {
 func execAction(s *state.AppState, id string) {
 	switch id {
 	case "newThread":
-		s.Layout.AgentCollapsed = false
-		s.View = "newthread"
+		s.ToggleNavView("newthread")
 	case "openSettings":
-		s.Modal = state.ModalSettings
+		if s.Modal == state.ModalSettings {
+			s.Modal = state.ModalNone
+		} else {
+			s.Modal = state.ModalSettings
+		}
 	case "recentFiles":
 		s.Modal = state.ModalSwitcher
 	case "cheatsheet":
-		s.Modal = state.ModalCheatsheet
+		if s.Modal == state.ModalCheatsheet {
+			s.Modal = state.ModalNone
+		} else {
+			s.Modal = state.ModalCheatsheet
+		}
 	case "branches":
 		s.BranchSubTarget = ""
 		s.Modal = state.ModalBranchPopup
 	case "switchModel":
 		s.Modal = state.ModalModelMenu
 	case "toggleSidebar":
-		s.Layout.SidebarHidden = !s.Layout.SidebarHidden
+		s.ToggleSidebar()
 	case "toggleAgent":
-		s.Layout.AgentCollapsed = !s.Layout.AgentCollapsed
+		s.SetAgentCollapsed(!s.Layout.AgentCollapsed)
 	case "view.workflows":
-		s.Layout.AgentCollapsed = false
-		s.View = "workflows"
+		s.ToggleNavView("workflows")
 	case "view.automations":
-		s.Layout.AgentCollapsed = false
-		s.View = "automations"
+		s.ToggleNavView("automations")
 	case "tool.editor":
-		s.Layout.Activate(dock.ToolEditor, false)
-	case "tool.changes", "commit":
-		s.Layout.Activate(dock.ToolChanges, false)
+		s.ActivateTool(dock.ToolEditor, true)
+	case "tool.changes":
+		s.ActivateTool(dock.ToolChanges, true)
+	case "commit":
+		s.ActivateTool(dock.ToolChanges, false)
 	case "tool.git":
-		s.Layout.Activate(dock.ToolGit, false)
-	case "tool.run", "run":
+		s.ActivateTool(dock.ToolGit, true)
+	case "tool.run":
+		s.ActivateTool(dock.ToolRun, true)
+	case "run":
 		s.StartRunConfig(nil)
-	case "tool.debug", "debug":
+	case "tool.debug":
+		s.ActivateTool(dock.ToolDebug, true)
+	case "debug":
 		s.StartDebugConfig(nil)
-	case "tool.find", "findUsages":
-		s.Layout.Activate(dock.ToolFind, false)
+	case "tool.ssh":
+		s.ActivateTool(dock.ToolSSH, true)
+	case "tool.database":
+		s.ActivateTool(dock.ToolDatabase, true)
+	case "tool.http":
+		s.ActivateTool(dock.ToolHTTP, true)
+	case "tool.find":
+		s.ActivateTool(dock.ToolFind, true)
+	case "findUsages":
+		s.ActivateTool(dock.ToolFind, false)
 	case "tool.terminal":
-		s.Layout.Activate(dock.ToolTerminal, false)
+		s.ActivateTool(dock.ToolTerminal, true)
 	case "gotoDecl":
 		s.GoToDeclarationOrUsages(-1)
 	case "gotoImpl":

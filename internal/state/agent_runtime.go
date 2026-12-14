@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo/ui/editor"
@@ -147,6 +148,15 @@ func (s *AppState) StartAgentTurn(th *Thread, text string, ctxCopy []agent.Conte
 
 	effectiveModel := s.ResolveEffectiveModelID(s.ActiveProv, s.ActiveModel, s.ActiveEffort)
 
+	var coalescer *agentDeltaCoalescer
+	if s.RunOnUI != nil {
+		coalescer = newAgentDeltaCoalescer(33*time.Millisecond, func(ev agent.Event) {
+			s.dispatchAgentUI(func() {
+				s.applyAgentEvent(th, msgID, seq, ev)
+			})
+		})
+	}
+
 	opts := agent.StartOptions{
 		ThreadID:      th.ID,
 		ProviderID:    s.ActiveProv,
@@ -169,6 +179,10 @@ func (s *AppState) StartAgentTurn(th *Thread, text string, ctxCopy []agent.Conte
 		Policy:        s.Policy,
 		MaxSteps:      16,
 		OnEvent: func(ev agent.Event) {
+			if coalescer != nil {
+				coalescer.Push(ev)
+				return
+			}
 			s.dispatchAgentUI(func() {
 				s.applyAgentEvent(th, msgID, seq, ev)
 			})
@@ -202,6 +216,9 @@ func (s *AppState) StartAgentTurn(th *Thread, text string, ctxCopy []agent.Conte
 			cancel()
 		}()
 		sendErr := sess.Send(turnCtx, userTurn)
+		if coalescer != nil {
+			coalescer.Close()
+		}
 		// Ensure turn always finalizes even if a custom/test driver returned without emitting EvTurnEnded
 		s.dispatchAgentUI(func() {
 			if th.RunSeq != seq || th.ActiveSession == nil {
@@ -482,6 +499,13 @@ func (s *AppState) applyAgentEvent(th *Thread, msgID string, seq uint64, ev agen
 	case agent.EvTurnStarted:
 		th.Status = "running"
 		th.RunningStage = i18n.L("思考与分析中…", "Thinking…")
+		th.RunningFocus = ""
+
+	case agent.EvFocusUpdated:
+		if f := strings.TrimSpace(firstNonEmpty(ev.Focus, ev.Title)); f != "" {
+			th.RunningFocus = f
+			th.RunningStage = f
+		}
 
 	case agent.EvItemStarted:
 		kind := ev.ItemKind
@@ -500,6 +524,12 @@ func (s *AppState) applyAgentEvent(th *Thread, msgID string, seq uint64, ev agen
 		}
 		if len(ev.Items) > 0 {
 			blk.Items = ev.Items
+		}
+		if len(ev.PlanSteps) > 0 {
+			blk.PlanSteps = convertPlanSteps(ev.PlanSteps)
+		}
+		if f := strings.TrimSpace(ev.Focus); f != "" {
+			th.RunningFocus = f
 		}
 		if len(ev.ImagePNG) > 0 {
 			blk.ImagePNG = ev.ImagePNG
@@ -556,6 +586,8 @@ func (s *AppState) applyAgentEvent(th *Thread, msgID string, seq uint64, ev agen
 			th.RunningStage = i18n.L("修改文件：", "Editing: ") + ev.Path
 		case "explore":
 			th.RunningStage = ev.Title
+		case "plan":
+			th.RunningStage = formatPlanStage(blk.PlanSteps)
 		case "computer":
 			th.RunningStage = i18n.L("桌面操控：", "Computer Use: ") + ev.Title
 		case "subagent":
@@ -594,6 +626,7 @@ func (s *AppState) applyAgentEvent(th *Thread, msgID string, seq uint64, ev agen
 			kind = "text"
 		}
 		blk := s.findOrAppendBlock(msg, ev.ItemID, kind)
+		blk.Completed = true
 		if !blk.StartedAt.IsZero() && blk.DurationSec == 0 {
 			blk.DurationSec = time.Since(blk.StartedAt).Seconds()
 		}
@@ -621,6 +654,13 @@ func (s *AppState) applyAgentEvent(th *Thread, msgID string, seq uint64, ev agen
 		}
 		if len(ev.Items) > 0 {
 			blk.Items = ev.Items
+		}
+		if len(ev.PlanSteps) > 0 {
+			blk.PlanSteps = convertPlanSteps(ev.PlanSteps)
+			th.RunningStage = formatPlanStage(blk.PlanSteps)
+		}
+		if f := strings.TrimSpace(ev.Focus); f != "" {
+			th.RunningFocus = f
 		}
 		if len(ev.ImagePNG) > 0 {
 			blk.ImagePNG = ev.ImagePNG
@@ -722,9 +762,19 @@ func (s *AppState) applyAgentEvent(th *Thread, msgID string, seq uint64, ev agen
 		th.ActiveSession = nil
 		th.CancelTurn = nil
 		th.RunningStage = ""
+		th.RunningFocus = ""
 		th.TimeLabel = i18n.L("刚刚", "Just now")
 		if !msg.StartedAt.IsZero() && msg.DurationSec == 0 {
 			msg.DurationSec = time.Since(msg.StartedAt).Seconds()
+		}
+		for i := range msg.Blocks {
+			b := &msg.Blocks[i]
+			if !b.Completed {
+				b.Completed = true
+				if !b.StartedAt.IsZero() && b.DurationSec == 0 {
+					b.DurationSec = time.Since(b.StartedAt).Seconds()
+				}
+			}
 		}
 		s.Locks.Release(th.Workspace, th.ID)
 
@@ -764,6 +814,7 @@ func (s *AppState) applyAgentEvent(th *Thread, msgID string, seq uint64, ev agen
 				th.CLISessionMsgCount = len(th.Messages)
 			}
 		}
+		s.NotifyVoiceAgentTurnEnded(th, msg, ev.Status)
 	}
 	s.Notify()
 }
@@ -813,21 +864,140 @@ func (s *AppState) syncIDEAfterAgentTurn(th *Thread, msg *ThreadMessage) {
 	}
 	// Reload any open editor tabs from disk in case a CLI modified files directly
 	if p := s.ProjectByID(th.Project); p != nil && p.Path != "" {
+		reloaded := map[string]bool{}
 		for _, cf := range th.TurnEdited {
-			s.reloadEditedFile(th.Project, cf.Path)
+			if cf.Path != "" && !reloaded[cf.Path] {
+				reloaded[cf.Path] = true
+				s.reloadEditedFile(th.Project, cf.Path)
+			}
 		}
 		if ws := s.Workspaces[th.Workspace]; ws != nil && ws.IDE != nil {
 			for _, openRel := range ws.IDE.OpenFiles {
-				if openRel != "" {
+				if openRel != "" && !reloaded[openRel] {
+					reloaded[openRel] = true
 					s.reloadEditedFile(th.Project, openRel)
 				}
 			}
 		}
-		// Refresh live Git diff tree so Changes & Diff view reflects Agent edits immediately
+		// Refresh live Git diff tree asynchronously (runs off the UI thread in desktop mode,
+		// stays deterministic/synchronous in headless tests) so turn completion never stutters.
 		if s.ProjectID == th.Project {
-			s.RefreshGit()
+			s.RefreshGitAsync(true)
 		}
 	}
+}
+
+func convertPlanSteps(steps []agent.PlanStep) []PlanStep {
+	out := make([]PlanStep, len(steps))
+	for i, st := range steps {
+		out[i] = PlanStep{Text: st.Text, Status: st.Status}
+	}
+	return out
+}
+
+func formatPlanStage(steps []PlanStep) string {
+	if len(steps) == 0 {
+		return ""
+	}
+	done := 0
+	activeText := ""
+	for _, st := range steps {
+		if st.Status == "done" {
+			done++
+		} else if activeText == "" && st.Status == "active" {
+			activeText = st.Text
+		}
+	}
+	if activeText != "" {
+		return fmt.Sprintf(i18n.L("步骤 %d/%d：%s", "Step %d/%d: %s"), done+1, len(steps), activeText)
+	}
+	return fmt.Sprintf(i18n.L("步骤进度 %d/%d", "Steps %d/%d"), done, len(steps))
+}
+
+// agentDeltaCoalescer batches high-frequency EvItemDelta text/thinking tokens into ~30fps UI flushes
+// so fast streaming models (150-300 tok/s) never saturate the main UI thread, while flushing
+// immediately before any structural event (EvItemStarted / EvItemCompleted / EvTurnEnded).
+type agentDeltaCoalescer struct {
+	mu       sync.Mutex
+	interval time.Duration
+	deliver  func(agent.Event)
+	pending  *agent.Event
+	buf      strings.Builder
+	timer    *time.Timer
+	closed   bool
+}
+
+func newAgentDeltaCoalescer(interval time.Duration, deliver func(agent.Event)) *agentDeltaCoalescer {
+	return &agentDeltaCoalescer{interval: interval, deliver: deliver}
+}
+
+func (dc *agentDeltaCoalescer) Push(ev agent.Event) {
+	if ev.Kind != agent.EvItemDelta {
+		dc.Flush()
+		dc.deliver(ev)
+		return
+	}
+	dc.mu.Lock()
+	if dc.closed {
+		dc.mu.Unlock()
+		return
+	}
+	if dc.pending != nil && (dc.pending.ItemID != ev.ItemID || dc.pending.ItemKind != ev.ItemKind) {
+		flushed := *dc.pending
+		flushed.Text = dc.buf.String()
+		dc.pending = nil
+		dc.buf.Reset()
+		if dc.timer != nil {
+			dc.timer.Stop()
+			dc.timer = nil
+		}
+		dc.mu.Unlock()
+		dc.deliver(flushed)
+		dc.mu.Lock()
+		if dc.closed {
+			dc.mu.Unlock()
+			return
+		}
+	}
+	if dc.pending == nil {
+		cp := ev
+		cp.Text = ""
+		dc.pending = &cp
+		dc.timer = time.AfterFunc(dc.interval, dc.Flush)
+	}
+	dc.buf.WriteString(ev.Text)
+	dc.mu.Unlock()
+}
+
+func (dc *agentDeltaCoalescer) Flush() {
+	dc.mu.Lock()
+	if dc.pending == nil {
+		dc.mu.Unlock()
+		return
+	}
+	flushed := *dc.pending
+	flushed.Text = dc.buf.String()
+	dc.pending = nil
+	dc.buf.Reset()
+	if dc.timer != nil {
+		dc.timer.Stop()
+		dc.timer = nil
+	}
+	dc.mu.Unlock()
+	if flushed.Text != "" {
+		dc.deliver(flushed)
+	}
+}
+
+func (dc *agentDeltaCoalescer) Close() {
+	dc.Flush()
+	dc.mu.Lock()
+	dc.closed = true
+	if dc.timer != nil {
+		dc.timer.Stop()
+		dc.timer = nil
+	}
+	dc.mu.Unlock()
 }
 
 func mergeChangeFileRef(list []ChangeFileRef, ref ChangeFileRef) []ChangeFileRef {

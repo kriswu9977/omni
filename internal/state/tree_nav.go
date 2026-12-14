@@ -175,6 +175,26 @@ func (s *AppState) EffectiveJavaPkgMode(proj *Project) string {
 	}
 }
 
+// CachedJavaPackageTree returns a cached JavaPackageNode tree for (sourceRootRel, flatten, excludeKey),
+// avoiding per-frame recursive directory/package traversal. Cleared automatically by Project.InvalidateDirCache().
+func CachedJavaPackageTree(proj *Project, sourceRootRel string, flatten bool, excludeKey string, isExcluded func(rel, name string) bool) []*JavaPackageNode {
+	if proj == nil {
+		return nil
+	}
+	key := fmt.Sprintf("%s|%v|%s|%d", sourceRootRel, flatten, excludeKey, len(proj.Files))
+	if proj.JavaPkgCache != nil {
+		if cached, ok := proj.JavaPkgCache[key]; ok {
+			return cached
+		}
+	}
+	res := BuildJavaPackageTree(proj, sourceRootRel, flatten, isExcluded)
+	if proj.JavaPkgCache == nil {
+		proj.JavaPkgCache = map[string][]*JavaPackageNode{}
+	}
+	proj.JavaPkgCache[key] = res
+	return res
+}
+
 // BuildJavaPackageTree builds either a Compact Middle Packages tree (flatten=false)
 // or a Flatten Packages list (flatten=true) under sourceRootRel (e.g. "src/main/java").
 func BuildJavaPackageTree(proj *Project, sourceRootRel string, flatten bool, isExcluded func(rel, name string) bool) []*JavaPackageNode {

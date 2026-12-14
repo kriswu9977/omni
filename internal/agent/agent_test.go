@@ -903,3 +903,161 @@ printf '%%s\n' '{"event":"result","result":{"conversation_id":"conv_new_777","st
 		t.Fatalf("expected 2 calls (expired resume + full-history fallback), got log:\n%s", string(rawLog3))
 	}
 }
+
+func TestCLIStreamThinkingSeparationPlanAndThinkTagSplitter(t *testing.T) {
+	var events []Event
+	sess := &cliSession{
+		opts: StartOptions{
+			OnEvent: func(ev Event) {
+				events = append(events, ev)
+			},
+		},
+	}
+	p := &cliStreamParser{
+		session:        sess,
+		turnID:         "turn1",
+		workDir:        "/repo",
+		toolKinds:      map[string]cliToolMeta{},
+		seenItems:      map[string]bool{},
+		codexReasoning: map[string]string{},
+	}
+
+	// 1. Multi-step Claude stream: thinking #1 -> TodoWrite plan -> thinking #2 -> text reply
+	p.consumeLine(`{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"First plan the fix."}}}`)
+	p.consumeLine(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_todo","name":"TodoWrite","input":{"todos":[{"content":"Inspect calc.go","status":"completed"},{"content":"Run unit tests","status":"in_progress"},{"content":"Update docs","status":"pending"}]}}]}}`)
+	p.consumeLine(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_todo","content":"ok"}]}}`)
+	p.consumeLine(`{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Now write final response."}}}`)
+	p.consumeLine(`{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"All done!"}}}`)
+	p.finish()
+
+	thinkStarts := map[string]bool{}
+	thinkCompleted := map[string]bool{}
+	var planSteps []PlanStep
+	for _, ev := range events {
+		if ev.ItemKind == "thinking" && ev.Kind == EvItemStarted {
+			thinkStarts[ev.ItemID] = true
+		}
+		if ev.ItemKind == "thinking" && ev.Kind == EvItemCompleted {
+			thinkCompleted[ev.ItemID] = true
+		}
+		if ev.ItemKind == "plan" && len(ev.PlanSteps) > 0 {
+			planSteps = ev.PlanSteps
+		}
+	}
+	if len(thinkStarts) != 2 || len(thinkCompleted) != 2 {
+		t.Fatalf("expected 2 distinct completed thinking blocks across tool call, starts=%v completed=%v", thinkStarts, thinkCompleted)
+	}
+	if len(planSteps) != 3 || planSteps[0].Status != "done" || planSteps[1].Status != "active" || planSteps[2].Status != "todo" {
+		t.Fatalf("expected Claude TodoWrite parsed into 3 PlanSteps (done/active/todo), got %+v", planSteps)
+	}
+
+	// 2. Codex reasoning streaming + todo_list
+	events = nil
+	p.consumeLine(`{"type":"item.updated","item":{"id":"r1","type":"reasoning","text":"Step A"}}`)
+	p.consumeLine(`{"type":"item.completed","item":{"id":"r1","type":"reasoning","text":"Step A -> Step B"}}`)
+	p.consumeLine(`{"type":"item.completed","item":{"id":"tl1","type":"todo_list","items":[{"text":"Build","completed":true},{"text":"Verify","completed":false}]}}`)
+	var codexThink string
+	var codexPlan []PlanStep
+	for _, ev := range events {
+		if ev.ItemKind == "thinking" && ev.Kind == EvItemDelta {
+			codexThink += ev.Text
+		}
+		if ev.ItemKind == "plan" {
+			codexPlan = ev.PlanSteps
+		}
+	}
+	if codexThink != "Step A -> Step B" {
+		t.Fatalf("expected incremental codex reasoning delta concat, got %q", codexThink)
+	}
+	if len(codexPlan) != 2 || codexPlan[0].Status != "done" || codexPlan[1].Status != "todo" {
+		t.Fatalf("expected codex todo_list parsed into PlanSteps, got %+v", codexPlan)
+	}
+
+	// 3. Inline <think>...</think> splitter across awkward chunk boundaries
+	var sp thinkTagSplitter
+	chunks := []string{"<thi", "nk>analyz", "ing bug</th", "ink>\n\nFixed!"}
+	var gotThink, gotText string
+	for _, ch := range chunks {
+		th, tx := sp.Feed(ch)
+		gotThink += th
+		gotText += tx
+	}
+	th, tx := sp.Flush()
+	gotThink += th
+	gotText += tx
+	if gotThink != "analyzing bug" || strings.TrimSpace(gotText) != "Fixed!" {
+		t.Fatalf("expected <think> splitter to separate thinking=%q text=%q", gotThink, gotText)
+	}
+
+	// 4. Built-in update_plan tool
+	var planEvs []Event
+	execTool := &ToolExecutor{
+		ThreadID: "th_plan",
+		OnEvent: func(ev Event) {
+			planEvs = append(planEvs, ev)
+		},
+	}
+	res := execTool.Execute(context.Background(), ToolCall{
+		ID:        "call_plan",
+		Name:      "update_plan",
+		Arguments: `{"focus":"Building Markdown preview","steps":[{"text":"Read code","status":"done"},{"text":"Edit file","status":"active"}]}`,
+	})
+	if res.IsError || len(planEvs) != 1 || planEvs[0].ItemKind != "plan" || len(planEvs[0].PlanSteps) != 2 || planEvs[0].Focus != "Building Markdown preview" {
+		t.Fatalf("expected update_plan tool to emit plan event + focus, res=%+v evs=%+v", res, planEvs)
+	}
+	if !strings.Contains(BuildSystemPrompt("/tmp/repo", false, false, nil), "update_plan") {
+		t.Fatalf("expected BuildSystemPrompt to instruct API Agents to call update_plan on complex multi-step tasks")
+	}
+
+	// 5. Antigravity CLI (`agy`) 2-frame streaming update_steps (empty params first -> populated on DONE) + update_focus
+	agyEvents := []Event{}
+	agySess := &cliSession{opts: StartOptions{OnEvent: func(ev Event) { agyEvents = append(agyEvents, ev) }}}
+	agyParser := &cliStreamParser{
+		session: agySess, turnID: "turn_agy",
+		toolKinds: map[string]cliToolMeta{}, seenItems: map[string]bool{}, codexReasoning: map[string]string{},
+	}
+	// Frame 1: RUNNING with empty params must NOT emit a stray explore block
+	agyParser.consumeLine(`{"event":"step_update","step_update":{"step_index":1,"step_type":"tool_call","state":"RUNNING","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{}}}}`)
+	// Frame 2: DONE with full steps payload must emit plan checklist!
+	agyParser.consumeLine(`{"event":"step_update","step_update":{"step_index":1,"step_type":"tool_call","state":"DONE","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Implement Markdown preview","status":"in_progress"},{"title":"Add unit tests","status":"pending"}]}}}}`)
+	// update_focus must emit EvFocusUpdated and never an explore block
+	agyParser.consumeLine(`{"event":"step_update","step_update":{"step_index":2,"step_type":"tool_call","state":"DONE","tool_name":"update_focus","tool_info":{"name":"update_focus","parameters":{"focus":"Building Markdown preview, split, and outline"}}}}`)
+	var gotAGYPlan []PlanStep
+	var gotAGYFocus string
+	for _, ev := range agyEvents {
+		if ev.ItemKind == "explore" {
+			t.Fatalf("update_steps/update_focus must NOT leak as explore block, got %+v", ev)
+		}
+		if ev.ItemKind == "plan" {
+			gotAGYPlan = ev.PlanSteps
+		}
+		if ev.Kind == EvFocusUpdated {
+			gotAGYFocus = ev.Focus
+		}
+	}
+	if len(gotAGYPlan) != 2 || gotAGYPlan[0].Status != "active" || gotAGYPlan[1].Status != "todo" {
+		t.Fatalf("expected AGY 2-frame update_steps parsed into PlanSteps, got %+v", gotAGYPlan)
+	}
+	if gotAGYFocus != "Building Markdown preview, split, and outline" {
+		t.Fatalf("expected AGY update_focus emitted as EvFocusUpdated, got %q", gotAGYFocus)
+	}
+
+	// 6. Claude Code incremental TaskCreate / TaskUpdate checklist
+	taskEvents := []Event{}
+	taskSess := &cliSession{opts: StartOptions{OnEvent: func(ev Event) { taskEvents = append(taskEvents, ev) }}}
+	taskParser := &cliStreamParser{
+		session: taskSess, turnID: "turn_tasks",
+		toolKinds: map[string]cliToolMeta{}, seenItems: map[string]bool{}, codexReasoning: map[string]string{},
+	}
+	taskParser.consumeLine(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tc1","name":"TaskCreate","input":{"subject":"Refactor parser","status":"in_progress"}},{"type":"tool_use","id":"tc2","name":"TaskCreate","input":{"subject":"Run verification","status":"pending"}}]}}`)
+	taskParser.consumeLine(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu1","name":"TaskUpdate","input":{"taskId":"1","status":"completed"}},{"type":"tool_use","id":"tu2","name":"TaskUpdate","input":{"taskId":"2","status":"in_progress"}}]}}`)
+	var latestTasks []PlanStep
+	for _, ev := range taskEvents {
+		if ev.ItemKind == "plan" {
+			latestTasks = ev.PlanSteps
+		}
+	}
+	if len(latestTasks) != 2 || latestTasks[0].Status != "done" || latestTasks[1].Status != "active" {
+		t.Fatalf("expected TaskCreate/TaskUpdate parsed into live PlanSteps, got %+v", latestTasks)
+	}
+}

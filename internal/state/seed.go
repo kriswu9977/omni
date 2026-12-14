@@ -18,6 +18,7 @@ import (
 	"omni/internal/settings"
 	sshx "omni/internal/ssh"
 	"omni/internal/view/dock"
+	"omni/internal/voice"
 	"omni/internal/workflow"
 	"omni/internal/workspace"
 )
@@ -46,8 +47,12 @@ func NewSeedState() *AppState {
 		ActivePerm:           policy.Auto,
 		ActiveEnv:            "worktree",
 		EditorStates:         map[string]*editor.State{},
-		EditorTreeOpen:       true,
-		FileTreeJavaPkgMode:  "auto",
+		EditorTreeOpen:        true,
+		MDViewMode:            "preview",
+		MDOutlineOpen:         true,
+		MDActiveHeading:       -1,
+		MDScrollTargetOrdinal: -1,
+		FileTreeJavaPkgMode:   "auto",
 		AgentBannerDismissed: map[string]bool{},
 		BlameOn:              false,
 		BlameScope:           "cur",
@@ -1236,6 +1241,11 @@ func initSettingsSession(s *AppState) *settings.Session {
 		{ID: "computerUse.enabled", Page: "computeruse", Title: "启用 Computer Use（桌面感知与操控）", Desc: "允许 Agent 截取屏幕、读取前台窗口 UI 控件树并执行键鼠操作（受敏感应用黑名单与 Esc 急停保护）", Scope: settings.ScopeGlobal, Default: false, Instant: true, Keywords: "computer use desktop screen screenshot ax click macos"},
 		{ID: "computerUse.requireApproval", Page: "computeruse", Title: "键鼠操控前始终要求人工确认", Desc: "开启后即使处于自动模式，点击/输入/快捷键也会先弹窗审批", Scope: settings.ScopeGlobal, Default: false, Instant: true, Keywords: "computer use approval confirm click type"},
 
+		// Agent · voice
+		{ID: "voice.engine", Page: "voice", Title: "语音识别与播报引擎", Desc: "默认使用 macOS 原生语音引擎（免配置），也支持切换至云端 OpenAI 兼容 Whisper + TTS", Scope: settings.ScopeGlobal, Default: "native", Instant: true, Keywords: "voice speech stt tts dictation whisper mic 语音 听写 对话"},
+		{ID: "voice.locale", Page: "voice", Title: "语音识别语言", Desc: "用于语音输入与语音对话的识别语言", Scope: settings.ScopeGlobal, Default: "zh-CN", Instant: true, Keywords: "voice locale language chinese english 语音 语言"},
+		{ID: "voice.autoSpeak", Page: "voice", Title: "语音对话自动播报 Agent 回复", Desc: "开启后，在语音对话模式下 Agent 回复完成将自动朗读，并在播报结束后继续聆听", Scope: settings.ScopeGlobal, Default: true, Instant: true, Keywords: "voice tts speak conversation auto 语音对话 播报"},
+
 		// Agent · usage
 		{ID: "usage.monthlyBudget", Page: "usage", Title: "每月预算上限", Desc: "所有按量计费的接入合计", Scope: settings.ScopeGlobal, Default: "3000", Keywords: "agent.budgetUSD budget cost"},
 		{ID: "usage.alertAt", Page: "usage", Title: "达到预算的多少时提醒", Desc: "预算预警阈值", Scope: settings.ScopeGlobal, Default: "80%"},
@@ -1425,7 +1435,7 @@ func initSettingsSession(s *AppState) *settings.Session {
 				}
 			}
 		case "ide.enabled":
-			if b, ok := v.(bool); ok {
+			if b, ok := v.(bool); ok && s.Layout.IDEDisabled != !b {
 				s.Layout.SetIDEDisabled(!b)
 				s.SaveLayout()
 			}
@@ -1436,6 +1446,18 @@ func initSettingsSession(s *AppState) *settings.Session {
 		case "computerUse.requireApproval":
 			if b, ok := v.(bool); ok {
 				s.SetComputerUseRequireApproval(b)
+			}
+		case "voice.engine":
+			if str, ok := v.(string); ok {
+				s.UpdateVoiceConfig(func(c *voice.Config) { c.Engine = str })
+			}
+		case "voice.locale":
+			if str, ok := v.(string); ok {
+				s.UpdateVoiceConfig(func(c *voice.Config) { c.Locale = str })
+			}
+		case "voice.autoSpeak":
+			if b, ok := v.(bool); ok {
+				s.UpdateVoiceConfig(func(c *voice.Config) { c.AutoSpeak = b })
 			}
 		case "ui.accent":
 			if str, ok := v.(string); ok {

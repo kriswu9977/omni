@@ -40,12 +40,12 @@ type ToolMeta struct {
 var Tools = []ToolMeta{
 	{ID: ToolEditor, Title: "项目 / 编辑器", Icon: "folder-tree", Shortcut: "⌘1", Fixed: true},
 	{ID: ToolChanges, Title: "变更 / 审查", Icon: "git-compare", Shortcut: "⌘0"},
-	{ID: ToolDatabase, Title: "数据库", Icon: "database"},
-	{ID: ToolHTTP, Title: "HTTP 客户端", Icon: "globe"},
+	{ID: ToolDatabase, Title: "数据库", Icon: "database", Shortcut: "⌘7"},
+	{ID: ToolHTTP, Title: "HTTP 客户端", Icon: "globe", Shortcut: "⌘8"},
 	{ID: ToolGit, Title: "Git", Icon: "git-branch", Shortcut: "⌘9"},
 	{ID: ToolRun, Title: "运行", Icon: "play", Shortcut: "⌘4"},
 	{ID: ToolDebug, Title: "调试", Icon: "bug", Shortcut: "⌘5"},
-	{ID: ToolSSH, Title: "SSH 远程主机", Icon: "server"},
+	{ID: ToolSSH, Title: "SSH 远程主机", Icon: "server", Shortcut: "⌘6"},
 	{ID: ToolFind, Title: "查找", Icon: "search-code", Shortcut: "⌘3"},
 	{ID: ToolTerminal, Title: "终端", Icon: "square-terminal", Shortcut: "⌥F12"},
 }
@@ -83,6 +83,8 @@ type Layout struct {
 	Floating       map[ToolID]Rect    `json:"floating,omitempty"`
 	FloatOpen      map[ToolID]bool    `json:"floatOpen,omitempty"`
 	Maximized      ToolID             `json:"maximized,omitempty"`
+	LastMain       ToolID             `json:"lastMain,omitempty"`
+	LastBottom     ToolID             `json:"lastBottom,omitempty"`
 	Sizes          map[string]float32 `json:"sizes"`
 	Touched        map[string]bool    `json:"touched"`
 	Theme          string             `json:"theme"`        // "dark" | "light"
@@ -137,6 +139,9 @@ func Load() Layout {
 	if l.Active == nil {
 		l.Active = map[Side]ToolID{SideMain: ToolEditor}
 	}
+	if l.Hidden == nil {
+		l.Hidden = map[Side]bool{}
+	}
 	if l.Sizes == nil {
 		l.Sizes = DefaultLayout().Sizes
 	}
@@ -154,7 +159,7 @@ func Load() Layout {
 	}
 	if l.IDEDisabled {
 		l.AgentCollapsed = false
-		if !l.IsToolEnabled(l.Active[SideMain]) {
+		if l.Active[SideMain] != "" && !l.IsToolEnabled(l.Active[SideMain]) {
 			l.Active[SideMain] = ToolEditor
 		}
 		if !l.IsToolEnabled(l.Active[SideBottom]) {
@@ -171,6 +176,9 @@ func Load() Layout {
 				l.FloatOpen[id] = false
 			}
 		}
+	}
+	if l.IDEHidden && l.AgentCollapsed {
+		l.AgentCollapsed = false
 	}
 	// Ensure newly added ToolRun exists in persisted layouts.
 	hasRun := false
@@ -319,13 +327,171 @@ func (l *Layout) firstEnabledInSide(side Side) ToolID {
 	return ""
 }
 
-// Activate opens or focuses a tool window in its current dock (clicking an already active
-// bottom/side tool toggles it collapsed, matching IDEA/prototype behavior).
+// ActiveTool returns the active, visible, enabled tool in side, or "".
+func (l *Layout) ActiveTool(side Side) ToolID {
+	if l == nil || side == SideFloat {
+		return ""
+	}
+	id := l.Active[side]
+	if id == "" || l.Hidden[side] || !l.IsToolEnabled(id) {
+		return ""
+	}
+	return id
+}
+
+// DockedOpenCount returns how many docked areas (SideMain, SideBottom, SideRight) currently have an active visible tool.
+func (l *Layout) DockedOpenCount() int {
+	if l == nil {
+		return 0
+	}
+	n := 0
+	if l.ActiveTool(SideMain) != "" {
+		n++
+	}
+	if l.ActiveTool(SideBottom) != "" {
+		n++
+	}
+	if l.ActiveTool(SideRight) != "" {
+		n++
+	}
+	return n
+}
+
+// HasAnyDockedOpen reports whether at least one docked (non-floating) tool window is active.
+func (l *Layout) HasAnyDockedOpen() bool {
+	if l == nil {
+		return false
+	}
+	if l.DockedOpenCount() > 0 {
+		return true
+	}
+	return l.Maximized != "" && l.IsToolEnabled(l.Maximized) && l.SideOf(l.Maximized) != SideFloat
+}
+
+// IsToolVisible reports whether tool id is currently rendered on screen.
+func (l *Layout) IsToolVisible(id ToolID) bool {
+	if l == nil || !l.IsToolEnabled(id) {
+		return false
+	}
+	side := l.SideOf(id)
+	if side == SideFloat {
+		return l.FloatOpen != nil && l.FloatOpen[id]
+	}
+	if l.IDEHidden {
+		return false
+	}
+	if l.Maximized != "" && l.IsToolEnabled(l.Maximized) {
+		return l.Maximized == id
+	}
+	return l.ActiveTool(side) == id
+}
+
+// PreferredBottomTool returns the best bottom-dock tool to open when toggling the bottom dock on.
+func (l *Layout) PreferredBottomTool() ToolID {
+	if l == nil {
+		return ""
+	}
+	if l.LastBottom != "" && l.IsToolEnabled(l.LastBottom) && l.SideOf(l.LastBottom) == SideBottom {
+		return l.LastBottom
+	}
+	if l.IsToolEnabled(ToolTerminal) && l.SideOf(ToolTerminal) == SideBottom {
+		return ToolTerminal
+	}
+	return l.firstEnabledInSide(SideBottom)
+}
+
+// SetIDEHidden shows or hides the docked right IDE pane while preserving layout invariants
+// (never collapsing Agent and hiding IDE at the same time; restoring a tool when unhiding an empty dock).
+func (l *Layout) SetIDEHidden(hidden bool) {
+	if l == nil {
+		return
+	}
+	if hidden {
+		l.IDEHidden = true
+		l.Maximized = ""
+		l.AgentCollapsed = false
+		return
+	}
+	l.IDEHidden = false
+	if !l.HasAnyDockedOpen() {
+		target := l.LastMain
+		if target == "" || !l.IsToolEnabled(target) || l.SideOf(target) != SideMain {
+			target = l.firstEnabledInSide(SideMain)
+		}
+		if target == "" {
+			target = l.PreferredBottomTool()
+		}
+		if target == "" {
+			target = l.firstEnabledInSide(SideRight)
+		}
+		if target != "" {
+			side := l.SideOf(target)
+			if l.Active == nil {
+				l.Active = map[Side]ToolID{}
+			}
+			if l.Hidden == nil {
+				l.Hidden = map[Side]bool{}
+			}
+			l.Active[side] = target
+			l.Hidden[side] = false
+		}
+	}
+}
+
+// SetAgentCollapsed collapses or expands the Agent pane, ensuring the IDE pane is open when collapsed.
+func (l *Layout) SetAgentCollapsed(collapsed bool) {
+	if l == nil {
+		return
+	}
+	if l.IDEDisabled || !l.HasAnyEnabledTool() {
+		l.AgentCollapsed = false
+		return
+	}
+	if collapsed {
+		l.AgentCollapsed = true
+		if l.IDEHidden || !l.HasAnyDockedOpen() {
+			l.SetIDEHidden(false)
+		}
+		return
+	}
+	l.AgentCollapsed = false
+}
+
+// HideTool closes tool id in its dock. If no docked tools remain open, collapses the right IDE pane.
+func (l *Layout) HideTool(id ToolID) {
+	if l == nil || id == "" {
+		return
+	}
+	if l.Maximized == id {
+		l.Maximized = ""
+	}
+	side := l.SideOf(id)
+	if side == SideFloat {
+		if l.FloatOpen != nil {
+			l.FloatOpen[id] = false
+		}
+		return
+	}
+	if l.Active[side] == id {
+		if side == SideMain {
+			l.LastMain = id
+		} else if side == SideBottom {
+			l.LastBottom = id
+		}
+		l.Active[side] = ""
+	}
+	if !l.HasAnyDockedOpen() {
+		l.SetIDEHidden(true)
+	}
+}
+
+// Activate opens or focuses a tool window in its current dock.
+// When toggleIfActive is true and id is currently visible on screen, it closes id
+// (collapsing the entire right IDE pane automatically when no docked tools remain open).
 func (l *Layout) Activate(id ToolID, toggleIfActive bool) {
 	if !l.IsToolEnabled(id) {
 		return
 	}
-	l.IDEHidden = false
 	side := l.SideOf(id)
 	if side == SideFloat {
 		if l.FloatOpen == nil {
@@ -341,12 +507,28 @@ func (l *Layout) Activate(id ToolID, toggleIfActive bool) {
 		}
 		return
 	}
-	if toggleIfActive && side != SideMain && l.Active[side] == id {
-		l.Active[side] = ""
+	// Check visibility BEFORE mutating IDEHidden so clicking a hidden tool always opens it.
+	if toggleIfActive && l.IsToolVisible(id) {
+		l.HideTool(id)
 		return
 	}
+	if l.Maximized != "" && l.Maximized != id {
+		l.Maximized = ""
+	}
+	if l.Active == nil {
+		l.Active = map[Side]ToolID{}
+	}
+	if l.Hidden == nil {
+		l.Hidden = map[Side]bool{}
+	}
+	l.IDEHidden = false
 	l.Active[side] = id
 	l.Hidden[side] = false
+	if side == SideMain {
+		l.LastMain = id
+	} else if side == SideBottom {
+		l.LastBottom = id
+	}
 }
 
 // MoveTo moves a non-fixed tool window to targetSide.
@@ -368,8 +550,8 @@ func (l *Layout) MoveTo(id ToolID, target Side) {
 	}
 	l.Docks[old] = filtered
 	if l.Active[old] == id {
-		if old == SideMain && len(filtered) > 0 {
-			l.Active[old] = filtered[0]
+		if old == SideMain {
+			l.Active[old] = l.firstEnabledInSide(SideMain)
 		} else {
 			l.Active[old] = ""
 		}
@@ -527,8 +709,14 @@ func Resolve(win Size, l Layout) Computed {
 		c.StatusLevel = 1
 	}
 
+	hasMain := l.ActiveTool(SideMain) != ""
+	hasBottom := l.ActiveTool(SideBottom) != ""
+	hasRight := l.ActiveTool(SideRight) != ""
+	hasMax := l.Maximized != "" && l.IsToolEnabled(l.Maximized) && l.SideOf(l.Maximized) != SideFloat
+	ideHidden := l.IDEHidden || (!hasMain && !hasBottom && !hasRight && !hasMax)
+
 	// Sidebar width: 268 (>1280), 232 (<=1280), 0 when collapsed or hidden.
-	agentCollapsed := l.AgentCollapsed && !l.IDEDisabled
+	agentCollapsed := l.AgentCollapsed && !l.IDEDisabled && !ideHidden
 	if !agentCollapsed && !l.SidebarHidden {
 		if win.W <= 1280 {
 			c.SidebarW = 232
@@ -547,7 +735,7 @@ func Resolve(win Size, l Layout) Computed {
 
 	// Rule ①: Both Agent and IDE/File-Viewer can narrow to 340px (or share proportionally on ultra-narrow windows).
 	switch {
-	case l.IDEHidden:
+	case ideHidden:
 		c.AgentW = avail
 		c.IDEW = 0
 	case agentCollapsed:
@@ -587,49 +775,72 @@ func Resolve(win Size, l Layout) Computed {
 
 	// IDE dock geometry
 	if c.IDEW > 0 {
-		hasBottom := l.Active[SideBottom] != "" && !l.Hidden[SideBottom] && l.IsToolEnabled(l.Active[SideBottom])
-		hasRight := l.Active[SideRight] != "" && !l.Hidden[SideRight] && l.IsToolEnabled(l.Active[SideRight])
-
-		// Rule ⑥: IDEW < 600 -> right dock moves below main
-		c.RightBelowMain = hasRight && c.IDEW < 600
-
-		if hasRight && !c.RightBelowMain {
-			savedR := l.Sizes["dock.right"]
-			if savedR <= 0 {
-				savedR = 360
-			}
-			maxR := c.IDEW - MainMinWidth
-			if c.IDEW-300 < maxR {
-				maxR = c.IDEW - 300
-			}
-			c.RightW = clampf(savedR, 180, maxR)
-		}
-
 		ideH := c.BodyH
-		if hasBottom {
-			b := l.Sizes["dock.bottom"]
-			if !l.Touched["dock.bottom"] || b <= 0 {
-				b = min(float32(320), ideH*0.42)
+		switch {
+		case !hasMain && !hasBottom && hasRight:
+			c.RightW = c.IDEW
+			c.RightH = ideH
+		case !hasMain && hasBottom && !hasRight:
+			c.BottomH = ideH
+		default:
+			// Rule ⑥: IDEW < 600 -> right dock moves below main
+			c.RightBelowMain = hasRight && c.IDEW < 600
+
+			if hasRight && !c.RightBelowMain {
+				savedR := l.Sizes["dock.right"]
+				if savedR <= 0 {
+					savedR = 360
+				}
+				maxR := c.IDEW - MainMinWidth
+				if c.IDEW-300 < maxR {
+					maxR = c.IDEW - 300
+				}
+				c.RightW = clampf(savedR, 180, maxR)
 			}
-			maxB := ideH - MainMinHeight
-			if maxB < 0 {
-				maxB = 0
+
+			if hasBottom {
+				if !hasMain && !c.RightBelowMain {
+					c.BottomH = ideH
+				} else {
+					b := l.Sizes["dock.bottom"]
+					if !l.Touched["dock.bottom"] || b <= 0 {
+						b = min(float32(320), ideH*0.42)
+					}
+					maxB := ideH - MainMinHeight
+					if maxB < 0 {
+						maxB = 0
+					}
+					c.BottomH = clampf(b, min(BottomMinHeight, maxB), maxB)
+				}
 			}
-			c.BottomH = clampf(b, min(BottomMinHeight, maxB), maxB)
+
+			remH := ideH - c.BottomH
+			if hasMain {
+				if c.RightBelowMain {
+					c.RightH = clampf(remH*0.44, min(float32(120), remH-MainMinHeight), max(float32(0), remH-MainMinHeight))
+					c.MainH = remH - c.RightH
+				} else {
+					c.MainH = remH
+				}
+			} else if c.RightBelowMain {
+				c.RightH = remH
+			}
 		}
 
-		remH := ideH - c.BottomH
-		if c.RightBelowMain {
-			c.RightH = clampf(remH*0.44, min(float32(120), remH-MainMinHeight), max(float32(0), remH-MainMinHeight))
-			c.MainH = remH - c.RightH
-		} else {
-			c.MainH = remH
+		mainW := c.IDEW
+		if hasRight && !c.RightBelowMain && (hasMain || hasBottom) {
+			mainW = c.IDEW - c.RightW
 		}
-
-		mainW := c.IDEW - c.RightW
 		c.IconOnlyHeaders = mainW <= 520
 		c.HideHeaderSub = mainW <= 470
-		c.CompactCommit = c.MainH <= 380
+		topH := c.MainH
+		if topH <= 0 {
+			topH = c.BottomH
+		}
+		if topH <= 0 {
+			topH = c.RightH
+		}
+		c.CompactCommit = topH <= 380
 	}
 
 	return c

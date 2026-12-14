@@ -131,10 +131,14 @@ func (m ModelInfo) SupportsEffort(e Effort) bool {
 
 // ContextRef is an attached context chip (@file, #db, #ssh, #http, #bp, #dbg, #term, #git, #wf, #img).
 type ContextRef struct {
-	Kind     string `json:"kind"`
-	Label    string `json:"label"`
-	Ref      string `json:"ref,omitempty"`
-	Snapshot string `json:"snapshot,omitempty"`
+	Kind      string `json:"kind"`
+	Label     string `json:"label"`
+	Ref       string `json:"ref,omitempty"`
+	Snapshot  string `json:"snapshot,omitempty"`
+	ImagePath string `json:"imagePath,omitempty"`
+	MimeType  string `json:"mimeType,omitempty"`
+	Width     int    `json:"width,omitempty"`
+	Height    int    `json:"height,omitempty"`
 }
 
 // HistoryMessage carries prior conversation turns for stateless API drivers.
@@ -163,8 +167,15 @@ const (
 	EvApprovalRequested EventKind = "approval.requested"
 	EvApprovalResolved  EventKind = "approval.resolved"
 	EvUsageReported     EventKind = "usage.reported"
+	EvFocusUpdated      EventKind = "focus.updated"
 	EvNotice            EventKind = "notice"
 )
+
+// PlanStep represents a single step inside an Agent step-progress checklist (TodoWrite / update_steps / update_plan).
+type PlanStep struct {
+	Text   string
+	Status string // "done" | "active" | "todo" | "skipped" | "failed"
+}
 
 // Event is emitted by a Session to the thread engine / UI.
 type Event struct {
@@ -180,6 +191,8 @@ type Event struct {
 	Command    string
 	Output     string
 	Items      []string
+	PlanSteps  []PlanStep
+	Focus      string // concise live phase summary (update_focus / update_plan.focus)
 	Added      int
 	Removed    int
 	Result     string

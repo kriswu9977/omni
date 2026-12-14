@@ -151,6 +151,9 @@ func RecentProjectsPath() string { return filepath.Join(HomeDir(), "recent_proje
 // ComputerUsePath returns ~/.omni/computer_use.json.
 func ComputerUsePath() string { return filepath.Join(HomeDir(), "computer_use.json") }
 
+// VoicePath returns ~/.omni/voice.json.
+func VoicePath() string { return filepath.Join(HomeDir(), "voice.json") }
+
 // BinDir returns ~/.omni/bin (for isolated native helpers like omni-cu-helper).
 func BinDir() string { return filepath.Join(HomeDir(), "bin") }
 

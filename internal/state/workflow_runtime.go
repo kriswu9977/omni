@@ -83,7 +83,8 @@ func (s *AppState) StopWorkflow() {
 	}
 }
 
-// OpenArtifactFile opens an on-disk workflow report or generated artifact directly inside Omni's Editor.
+// OpenArtifactFile opens an on-disk workflow report, markdown link, or generated artifact
+// directly inside Omni's Editor content pane without forcing the optional Project File Tree open.
 func (s *AppState) OpenArtifactFile(rawPath string, line int) {
 	p := strings.TrimSpace(strings.TrimPrefix(rawPath, "file://"))
 	if p == "" {
@@ -101,6 +102,12 @@ func (s *AppState) OpenArtifactFile(rawPath string, line int) {
 	if fi, err := os.Stat(absPath); err == nil && fi.IsDir() {
 		s.RevealInFinder(absPath)
 		return
+	}
+
+	openContentOnlyIfEditorClosed := func() {
+		if !s.Layout.IsToolVisible(dock.ToolEditor) {
+			s.EditorTreeOpen = false
+		}
 	}
 
 	// If file belongs to an open project on disk, switch/open it as a native workspace file.
@@ -125,14 +132,26 @@ func (s *AppState) OpenArtifactFile(rawPath string, line int) {
 				s.Toast("info", absPath)
 				return
 			}
-			s.Layout.IDEHidden = false
-			s.Layout.Activate(dock.ToolEditor, false)
+			openContentOnlyIfEditorClosed()
 			if pr.ID != s.ProjectID {
 				s.OpenFileInProject(pr.ID, cleanRel, line)
 			} else {
 				s.OpenFile(cleanRel, line)
 			}
-			s.LocateActiveFile()
+			return
+		}
+	}
+
+	// In-memory / non-disk-backed project file fallback
+	if proj != nil && proj.Files != nil {
+		cleanRel := filepath.ToSlash(p)
+		if _, ok := proj.Files[cleanRel]; ok {
+			if !s.Layout.IsToolEnabled(dock.ToolEditor) {
+				s.Toast("info", cleanRel)
+				return
+			}
+			openContentOnlyIfEditorClosed()
+			s.OpenFile(cleanRel, line)
 			return
 		}
 	}
@@ -153,8 +172,7 @@ func (s *AppState) OpenArtifactFile(rawPath string, line int) {
 			s.Toast("info", absPath)
 			return
 		}
-		s.Layout.IDEHidden = false
-		s.Layout.Activate(dock.ToolEditor, false)
+		openContentOnlyIfEditorClosed()
 		s.OpenFile(absPath, line)
 		return
 	}

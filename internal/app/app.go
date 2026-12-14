@@ -58,6 +58,7 @@ func (a *App) LoadPersistedLayout() {
 	a.State.LoadAutomations()
 	a.State.LoadCustomProviders()
 	a.State.LoadComputerUse()
+	a.State.LoadVoice()
 	a.State.LoadCachedCLIModels()
 	a.State.RefreshAllCLIModelsAsync()
 }
@@ -140,7 +141,7 @@ func (a *App) View(c *ui.Context) {
 		// 2. Main Body Row
 		ui.Row(c).Height(comp.BodyH).FillWidth().AlignItems(ui.Stretch).Children(func() {
 			// Collapsed Agent Rail (44px)
-			shell.AgentRail(c, p, s)
+			shell.AgentRail(c, p, s, comp)
 
 			// Left Threads Sidebar (268px / 232px / 0)
 			shell.Sidebar(c, p, s, comp)
@@ -167,6 +168,7 @@ func (a *App) View(c *ui.Context) {
 			case comp.AgentW > 0 && comp.IDEW > 0:
 				splitTotal := comp.AgentW + comp.IDEW
 				agentSize := comp.AgentW
+				c.Key("body-center-split")
 				sp := ui.Split(c, &agentSize, renderAgent, func() {
 					a.renderIDEDock(c, p, s, comp)
 				}).Grow(1).FillHeight()
@@ -186,8 +188,10 @@ func (a *App) View(c *ui.Context) {
 					a.saveLayoutIfEnabled()
 				}
 			case comp.AgentW > 0:
+				c.Key("body-center-agent")
 				ui.Box(c).Width(comp.AgentW).FillHeight().Shrink(0).Children(renderAgent)
 			case comp.IDEW > 0:
+				c.Key("body-center-ide")
 				ui.Box(c).Width(comp.IDEW).FillHeight().Shrink(0).Children(func() {
 					a.renderIDEDock(c, p, s, comp)
 				})
@@ -304,13 +308,13 @@ func (a *App) handleShortcuts(root ui.Element) {
 	}
 
 	// Run / Debug / VCS
-	if root.Shortcut(ui.Alt, ui.KeyF8) && s.Layout.IsToolEnabled(dock.ToolDebug) {
+	if s.Layout.IsToolEnabled(dock.ToolDebug) && root.Shortcut(ui.Alt, ui.KeyF8) {
 		s.Modal = state.ModalEvalExpr
 	}
-	if root.Shortcut(ui.Ctrl, ui.KeyR) && s.Layout.IsToolEnabled(dock.ToolRun) {
+	if s.Layout.IsToolEnabled(dock.ToolRun) && root.Shortcut(ui.Ctrl, ui.KeyR) {
 		s.StartRunConfig(nil)
 	}
-	if root.Shortcut(ui.Ctrl, ui.KeyD) && s.Layout.IsToolEnabled(dock.ToolDebug) {
+	if s.Layout.IsToolEnabled(dock.ToolDebug) && root.Shortcut(ui.Ctrl, ui.KeyD) {
 		s.StartDebugConfig(nil)
 	}
 	if root.Shortcut(ui.Ctrl, ui.KeyV) {
@@ -319,7 +323,7 @@ func (a *App) handleShortcuts(root ui.Element) {
 		s.Modal = state.ModalBranchPopup
 	}
 	if root.Shortcut(ui.Cmd, ui.KeyK) {
-		s.Layout.Activate(dock.ToolChanges, false)
+		s.ActivateTool(dock.ToolChanges, false)
 	}
 	if root.Shortcut(ui.Cmd, ui.KeyT) {
 		s.GitUpdateRebase = fmt.Sprint(s.Settings.Get("git.update")) == "rebase"
@@ -329,38 +333,46 @@ func (a *App) handleShortcuts(root ui.Element) {
 		s.OpenGitPushDialog()
 	}
 
-	// Tool Windows
+	// Tool Windows (pressing an active visible tool window shortcut toggles it closed)
 	if root.Shortcut(ui.Cmd, ui.Key1) {
-		s.Layout.Activate(dock.ToolEditor, false)
+		s.ActivateTool(dock.ToolEditor, true)
 	}
 	if root.Shortcut(ui.Cmd, ui.Key3) {
-		s.Layout.Activate(dock.ToolFind, false)
+		s.ActivateTool(dock.ToolFind, true)
 	}
 	if root.Shortcut(ui.Cmd, ui.Key4) {
-		s.Layout.Activate(dock.ToolRun, false)
+		s.ActivateTool(dock.ToolRun, true)
 	}
 	if root.Shortcut(ui.Cmd, ui.Key5) {
-		s.Layout.Activate(dock.ToolDebug, false)
+		s.ActivateTool(dock.ToolDebug, true)
+	}
+	if root.Shortcut(ui.Cmd, ui.Key6) {
+		s.ActivateTool(dock.ToolSSH, true)
+	}
+	if root.Shortcut(ui.Cmd, ui.Key7) {
+		s.ActivateTool(dock.ToolDatabase, true)
+	}
+	if root.Shortcut(ui.Cmd, ui.Key8) {
+		s.ActivateTool(dock.ToolHTTP, true)
 	}
 	if root.Shortcut(ui.Cmd, ui.Key9) {
-		s.Layout.Activate(dock.ToolGit, false)
+		s.ActivateTool(dock.ToolGit, true)
 	}
 	if root.Shortcut(ui.Cmd, ui.Key0) {
-		s.Layout.Activate(dock.ToolChanges, false)
+		s.ActivateTool(dock.ToolChanges, true)
 	}
 	if root.Shortcut(ui.Alt, ui.KeyF12) {
-		s.Layout.Activate(dock.ToolTerminal, false)
+		s.ActivateTool(dock.ToolTerminal, true)
 	}
 
 	// Agent & App
 	if root.Shortcut(ui.Cmd, ui.KeyN) {
-		s.Layout.AgentCollapsed = false
-		s.View = "newthread"
+		s.ToggleNavView("newthread")
 	}
 	if root.Shortcut(ui.Cmd, ui.KeyI) {
 		if ws := s.ActiveWorkspace(); ws != nil && ws.IDE != nil && ws.IDE.ActiveFile != "" {
 			s.AddContext(agent.ContextRef{Kind: "sel", Label: fmt.Sprintf("%s:%d", filepath.Base(ws.IDE.ActiveFile), ws.IDE.CursorLine)})
-			s.Layout.AgentCollapsed = false
+			s.SetAgentCollapsed(false)
 			s.Toast("ok", "已将当前代码选区附加给 Agent")
 		}
 	}
@@ -385,34 +397,40 @@ func (a *App) handleShortcuts(root ui.Element) {
 			s.StopThread(th.ID)
 		}
 	}
-	if root.Shortcut(0, ui.KeyEscape) && s.Modal == state.ModalNone && s.ComputerUse != nil && s.ComputerUse.Status().Active {
+	if s.Modal == state.ModalNone && s.ComputerUse != nil && s.ComputerUse.Status().Active && root.Shortcut(0, ui.KeyEscape) {
 		s.EmergencyStopComputerUse()
+	} else if s.Modal == state.ModalNone && s.IsVoiceActive() && root.Shortcut(0, ui.KeyEscape) {
+		s.StopVoice()
 	}
-	if root.Shortcut(ui.Ctrl|ui.Alt, ui.KeyP) && !s.Layout.IDEDisabled {
-		s.Layout.AgentCollapsed = !s.Layout.AgentCollapsed
-		a.saveLayoutIfEnabled()
+	if !s.Layout.IDEDisabled && root.Shortcut(ui.Ctrl|ui.Alt, ui.KeyP) {
+		s.SetAgentCollapsed(!s.Layout.AgentCollapsed)
 	}
 	if root.Shortcut(ui.Ctrl|ui.Alt, ui.KeyS) {
-		s.Layout.SidebarHidden = !s.Layout.SidebarHidden
-		a.saveLayoutIfEnabled()
+		s.ToggleSidebar()
 	}
 	if root.Shortcut(ui.Ctrl|ui.Alt, ui.KeyM) {
 		s.PopupFromKey = true
 		s.Modal = state.ModalModelMenu
 	}
 	if root.Shortcut(ui.Ctrl|ui.Alt, ui.KeyW) {
-		s.Layout.AgentCollapsed = false
-		s.View = "workflows"
+		s.ToggleNavView("workflows")
 	}
 	if root.Shortcut(ui.Ctrl|ui.Alt, ui.KeyA) {
-		s.Layout.AgentCollapsed = false
-		s.View = "automations"
+		s.ToggleNavView("automations")
 	}
 	if root.Shortcut(ui.Cmd, ui.KeyComma) {
-		s.Modal = state.ModalSettings
+		if s.Modal == state.ModalSettings {
+			s.Modal = state.ModalNone
+		} else {
+			s.Modal = state.ModalSettings
+		}
 	}
 	if root.Shortcut(ui.Shift, ui.KeySlash) {
-		s.Modal = state.ModalCheatsheet
+		if s.Modal == state.ModalCheatsheet {
+			s.Modal = state.ModalNone
+		} else {
+			s.Modal = state.ModalCheatsheet
+		}
 	}
 }
 
@@ -424,52 +442,41 @@ func (a *App) renderIDEDock(c *ui.Context, p theme.Palette, s *state.AppState, c
 			return
 		}
 
-		mainTool := s.Layout.Active[dock.SideMain]
-		if mainTool == "" || !s.Layout.IsToolEnabled(mainTool) {
-			mainTool = ""
-			for _, tid := range s.Layout.Docks[dock.SideMain] {
-				if s.Layout.IsToolEnabled(tid) {
-					mainTool = tid
-					break
-				}
-			}
-		}
-		bottomTool := s.Layout.Active[dock.SideBottom]
-		if !s.Layout.IsToolEnabled(bottomTool) {
-			bottomTool = ""
-		}
-		rightTool := s.Layout.Active[dock.SideRight]
-		if !s.Layout.IsToolEnabled(rightTool) {
-			rightTool = ""
-		}
+		mainTool := s.Layout.ActiveTool(dock.SideMain)
+		bottomTool := s.Layout.ActiveTool(dock.SideBottom)
+		rightTool := s.Layout.ActiveTool(dock.SideRight)
 		if mainTool == "" && bottomTool == "" && rightTool == "" {
-			ui.Column(c).Fill().Center().Gap(10).Padding(24).Children(func() {
-				ui.Text(c, i18n.L("所有 IDE 工具窗口均已关闭", "All IDE tool windows are disabled")).FontSize(13).FontWeight(600).TextColor(p.Tx2)
-				ui.Text(c, i18n.L("可在「设置 › 窗口布局」中重新启用需要的工具，或关闭整个 IDE 模块。", "Re-enable tools or turn off the IDE module in Settings › Window Layout.")).FontSize(12).TextColor(p.Tx3)
-				if btn := ui.ButtonBase(c).Height(28).Padding(0, 12).Radius(7).Background(p.AccentSoft).Border(1, p.AccentLine).Center().Cursor(ui.CursorPointer); btn.Clicked() {
-					s.SettingsPage = "layout"
-					s.Modal = state.ModalSettings
-				} else {
-					btn.Children(func() {
-						ui.Text(c, i18n.L("打开窗口布局设置", "Open Window Layout Settings")).FontSize(12).TextColor(p.Accent)
-					})
-				}
+			return
+		}
+		showMain := mainTool != ""
+		showBottom := comp.BottomH > 0 && bottomTool != ""
+		showRightBeside := !comp.RightBelowMain && comp.RightW > 0 && rightTool != ""
+		showRightStacked := comp.RightBelowMain && comp.RightH > 0 && rightTool != ""
+
+		// Only SideRight is open -> fills the entire right IDE pane
+		if !showMain && !showBottom && rightTool != "" {
+			ui.Box(c).Fill().Clip().Children(func() {
+				renderTool(c, p, s, comp, rightTool)
 			})
 			return
 		}
-		showBottom := comp.BottomH > 0 && bottomTool != "" && !s.Layout.Hidden[dock.SideBottom]
-		showRightBeside := !comp.RightBelowMain && comp.RightW > 0 && rightTool != "" && !s.Layout.Hidden[dock.SideRight]
 
 		renderMainCol := func() {
-			if comp.RightBelowMain && comp.RightH > 0 && rightTool != "" {
+			if showRightStacked {
 				ui.Column(c).Fill().Children(func() {
-					ui.Box(c).Height(comp.MainH).FillWidth().Clip().Shrink(0).Children(func() {
-						renderTool(c, p, s, comp, mainTool)
-					})
-					ui.Box(c).Height(1).FillWidth().Background(p.Line).Shrink(0)
-					ui.Box(c).Height(comp.RightH - 1).FillWidth().Clip().Shrink(0).Children(func() {
-						renderTool(c, p, s, comp, rightTool)
-					})
+					if showMain {
+						ui.Box(c).Height(comp.MainH).FillWidth().Clip().Shrink(0).Children(func() {
+							renderTool(c, p, s, comp, mainTool)
+						})
+						ui.Box(c).Height(1).FillWidth().Background(p.Line).Shrink(0)
+						ui.Box(c).Height(comp.RightH - 1).FillWidth().Clip().Shrink(0).Children(func() {
+							renderTool(c, p, s, comp, rightTool)
+						})
+					} else {
+						ui.Box(c).Height(comp.RightH).FillWidth().Clip().Shrink(0).Children(func() {
+							renderTool(c, p, s, comp, rightTool)
+						})
+					}
 					if showBottom {
 						ui.Box(c).Height(1).FillWidth().Background(p.Line).Shrink(0)
 						ui.Box(c).Height(comp.BottomH - 1).FillWidth().Clip().Shrink(0).Children(func() {
@@ -479,7 +486,7 @@ func (a *App) renderIDEDock(c *ui.Context, p theme.Palette, s *state.AppState, c
 				})
 				return
 			}
-			if showBottom {
+			if showMain && showBottom {
 				mainH := comp.MainH
 				sp := ui.SplitVertical(c, &mainH, func() {
 					ui.Box(c).Fill().Clip().Children(func() {
@@ -507,9 +514,17 @@ func (a *App) renderIDEDock(c *ui.Context, p theme.Palette, s *state.AppState, c
 				}
 				return
 			}
-			ui.Box(c).Fill().Clip().Children(func() {
-				renderTool(c, p, s, comp, mainTool)
-			})
+			if showMain {
+				ui.Box(c).Fill().Clip().Children(func() {
+					renderTool(c, p, s, comp, mainTool)
+				})
+				return
+			}
+			if showBottom {
+				ui.Box(c).Fill().Clip().Children(func() {
+					renderTool(c, p, s, comp, bottomTool)
+				})
+			}
 		}
 
 		if showRightBeside {

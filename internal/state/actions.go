@@ -125,8 +125,11 @@ func (s *AppState) OpenAttachMenu() {
 		{Icon: "server", Label: "SSH 远程主机", Hint: "prod-api-01", OnClick: func() {
 			s.AddContext(agent.ContextRef{Kind: "ssh", Label: "prod-api-01"})
 		}},
-		{Icon: "image", Label: "图片或截图…", OnClick: func() {
-			s.AddContext(agent.ContextRef{Kind: "img", Label: "screenshot-1030.png"})
+		{Icon: "clipboard", Label: "粘贴剪贴板图片", Hint: "⌘V", OnClick: func() {
+			s.PendingClipboardImagePaste = true
+		}},
+		{Icon: "image", Label: "选择本地图片…", OnClick: func() {
+			s.ChooseAndAttachImageFile()
 		}},
 	}
 	s.Modal = ModalContextMenu
