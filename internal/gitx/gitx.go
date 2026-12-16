@@ -81,6 +81,7 @@ func New(dir string) *Client { return &Client{Dir: dir} }
 
 func (c *Client) run(ctx context.Context, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
+	configureCmd(cmd)
 	cmd.Dir = c.Dir
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -685,7 +686,13 @@ func (e *ToolExecutor) execRunCommand(ctx context.Context, call ToolCall) ToolEx
 
 	cctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, "/bin/sh", "-c", args.Command)
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(cctx, "cmd.exe", "/C", args.Command)
+	} else {
+		cmd = exec.CommandContext(cctx, "/bin/sh", "-c", args.Command)
+	}
+	configureProcessGroup(cmd)
 	if workDir != "" {
 		cmd.Dir = workDir
 	}

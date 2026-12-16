@@ -1035,6 +1035,8 @@ func (s *AppState) OpenEditAutomationModal(id string) {
 			s.NewAutoEnv = a.Env
 			if s.NewAutoEnv == "" {
 				s.NewAutoEnv = "Worktree"
+			} else if s.NewAutoEnv == "云端" || s.NewAutoEnv == "Cloud" {
+				s.NewAutoEnv = "本地"
 			}
 			s.NewAutoOut = a.Out
 			if s.NewAutoOut == "" {
@@ -1329,10 +1331,8 @@ func (s *AppState) ExecuteAutomation(id, trigger string) *AutomationRunRecord {
 		// Resolve or create Agent session thread according to a.NewSession
 		envCode := "worktree"
 		switch a.Env {
-		case "本地", "Local":
+		case "本地", "Local", "云端", "Cloud":
 			envCode = "local"
-		case "云端", "Cloud":
-			envCode = "cloud"
 		}
 		prov := a.Provider
 		if prov == "" {

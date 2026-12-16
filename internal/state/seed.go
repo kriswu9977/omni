@@ -1276,7 +1276,7 @@ func initSettingsSession(s *AppState) *settings.Session {
 
 		// VCS · env (project-scoped)
 		{ID: "env.initScript", Page: "env", Title: "初始化脚本", Desc: "在新 Worktree 的根目录执行；失败时线程会显示日志并暂停", Scope: settings.ScopeProject, Default: ""},
-		{ID: "env.defaultRun", Page: "env", Title: "新线程默认在哪里运行", Desc: "本地工作区 / 新 Worktree / 云端（预览）", Scope: settings.ScopeProject, Default: "local"},
+		{ID: "env.defaultRun", Page: "env", Title: "新线程默认在哪里运行", Desc: "本地工作区 / 新 Worktree", Scope: settings.ScopeProject, Default: "local"},
 		{ID: "env.afterWorktree", Page: "env", Title: "Worktree 线程完成后", Desc: "保留等待审查或自动合并", Scope: settings.ScopeProject, Default: "保留，等待审查"},
 
 		// Editor · editor
@@ -1414,7 +1414,6 @@ func initSettingsSession(s *AppState) *settings.Session {
 		{ID: "advanced.maxConcurrentThreads", Page: "advanced", Title: "同时运行的 Agent 线程上限", Scope: settings.ScopeGlobal, Default: "4"},
 		{ID: "advanced.toolCallLogs", Page: "advanced", Title: "记录完整的工具调用日志", Desc: "用于排查问题，日志保存在 ~/.omni/logs", Scope: settings.ScopeGlobal, Default: false},
 		{ID: "advanced.multiAgentWorkflow", Page: "advanced", Title: "多 Agent 协作（工作流画布中的并行节点）", Scope: settings.ScopeGlobal, Default: true},
-		{ID: "advanced.cloudEnv", Page: "advanced", Title: "云端运行环境", Desc: "在云端 Worktree 中运行线程，关闭电脑后继续", Scope: settings.ScopeGlobal, Default: false},
 	}
 
 	return settings.NewSession(defs, nil, func(id string, v any) {

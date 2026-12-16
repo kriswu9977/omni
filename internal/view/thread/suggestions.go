@@ -245,7 +245,7 @@ func renderStarterSuggestionGrid(c *ui.Context, p theme.Palette, s *state.AppSta
 // renderThreadSuggestionsBar renders sleek clickable follow-up suggestion chips above the Composer
 // ONLY after at least one full conversation turn (user prompt + Agent reply) has completed.
 func renderThreadSuggestionsBar(c *ui.Context, p theme.Palette, s *state.AppState, th *state.Thread) {
-	if th == nil || th.Status == "running" || th.Status == "approval" || strings.TrimSpace(s.DraftText) != "" || s.SuggestOpen != "" {
+	if th == nil || th.Status == "running" || th.Status == "approval" || len(th.QueuedPrompts) > 0 || strings.TrimSpace(s.DraftText) != "" || s.SuggestOpen != "" {
 		return
 	}
 	hasUser := false

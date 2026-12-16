@@ -227,13 +227,20 @@ func (s *AppState) RevealInFinder(relOrAbsPath string) {
 		}
 	}
 	if s.RunOnUI != nil {
-		if runtime.GOOS == "darwin" {
+		switch runtime.GOOS {
+		case "darwin":
 			if fi, err := os.Stat(full); err == nil && fi.IsDir() {
 				_ = exec.Command("open", full).Start()
 			} else {
 				_ = exec.Command("open", "-R", full).Start()
 			}
-		} else {
+		case "windows":
+			if fi, err := os.Stat(full); err == nil && fi.IsDir() {
+				_ = exec.Command("explorer", full).Start()
+			} else {
+				_ = exec.Command("explorer", "/select,"+full).Start()
+			}
+		default:
 			_ = exec.Command("xdg-open", filepath.Dir(full)).Start()
 		}
 	}
@@ -257,9 +264,12 @@ func (s *AppState) PlayMediaFile(relOrAbsPath string) {
 		return
 	}
 	if s.RunOnUI != nil {
-		if runtime.GOOS == "darwin" {
+		switch runtime.GOOS {
+		case "darwin":
 			_ = exec.Command("open", full).Start()
-		} else {
+		case "windows":
+			_ = exec.Command("cmd.exe", "/C", "start", "", full).Start()
+		default:
 			_ = exec.Command("xdg-open", full).Start()
 		}
 	}

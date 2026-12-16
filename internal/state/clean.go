@@ -406,11 +406,19 @@ func (s *AppState) openLocalProject(dir string, silent bool) error {
 	s.ActiveGitRepo = ""
 	s.GitRepoFilter = ""
 	s.GitBranchFilter = ""
+	s.GitLocal = nil
+	s.GitRemote = nil
+	s.GitTags = nil
+	s.GitStashes = nil
+	s.GitCommits = nil
 	s.GitCompareTitle = ""
 	s.GitCompareDiff = ""
 	s.DiffSelected = ""
 	s.Diffs = nil
 	s.CommitMsg = ""
+	if branch == "" && s.ActiveEnv != "local" {
+		s.ActiveEnv = "local"
+	}
 	s.ExpandedProjs[id] = true
 	s.Win.Workspace = wsID
 	s.HTTPFiles = httpFiles
@@ -501,6 +509,33 @@ func (s *AppState) HasGitRepo() bool {
 		return true
 	}
 	return len(s.GitLocal) > 0 || len(s.GitCommits) > 0
+}
+
+// ActiveGitState reports whether the active project/workspace has Git (purely from cached in-memory state,
+// safe to call every UI frame) along with the current branch name and ahead/behind counts.
+func (s *AppState) ActiveGitState() (hasGit bool, branch string, ahead, behind int) {
+	proj := s.ActiveProject()
+	ws := s.ActiveWorkspace()
+	for _, b := range s.GitLocal {
+		if b.Current {
+			branch = b.Name
+			ahead = b.Ahead
+			behind = b.Behind
+			break
+		}
+	}
+	if branch == "" {
+		if ws != nil && ws.Branch != "" {
+			branch = ws.Branch
+		} else if proj != nil && proj.Branch != "" {
+			branch = proj.Branch
+		}
+	}
+	hasGit = branch != "" || len(s.GitLocal) > 0 || len(s.GitCommits) > 0 || (proj != nil && len(proj.GitRepos) > 0)
+	if hasGit && branch == "" {
+		branch = "HEAD"
+	}
+	return hasGit, branch, ahead, behind
 }
 
 var multiRepoColors = []string{
@@ -882,6 +917,9 @@ func (s *AppState) applyGitSnapshot(wsID workspace.ID, snap *WorkspaceGitSnapsho
 			s.DiffsByWS[wsID] = nil
 			s.Diffs = nil
 			s.DiffSelected = ""
+			if s.ActiveEnv != "local" {
+				s.ActiveEnv = "local"
+			}
 		}
 		return
 	}
@@ -1219,6 +1257,7 @@ func (s *AppState) CloseProject(projectID string) {
 			s.GitStashes = nil
 			s.GitCommits = nil
 			s.Diffs = nil
+			s.ActiveEnv = "local"
 		}
 	}
 	s.SaveRecentProjects()

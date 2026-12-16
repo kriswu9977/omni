@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -207,46 +208,75 @@ func refreshCLISearchDirs() []string {
 	}
 	addSplit(os.Getenv("PATH"))
 
-	// Query macOS login zsh PATH (fast timeout; harmless if sandbox blocks shell)
-	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
-	defer cancel()
-	if out, err := exec.CommandContext(ctx, "/bin/zsh", "-lc", "echo $PATH").Output(); err == nil {
-		addSplit(strings.TrimSpace(string(out)))
+	// Query macOS/Unix login zsh PATH (fast timeout; harmless if sandbox blocks shell)
+	if runtime.GOOS != "windows" {
+		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+		defer cancel()
+		if out, err := exec.CommandContext(ctx, "/bin/zsh", "-lc", "echo $PATH").Output(); err == nil {
+			addSplit(strings.TrimSpace(string(out)))
+		}
 	}
 
-	// Standard macOS / Node / Python / Go / Rust CLI directories
-	common := []string{
-		"/opt/homebrew/bin",
-		"/opt/homebrew/sbin",
-		"/usr/local/bin",
-		"/Applications/Antigravity.app/Contents/Resources/app/bin",
-		"/usr/bin",
-		"/bin",
-	}
-	if home != "" {
-		common = append(common,
-			filepath.Join(home, ".antigravity", "bin"),
-			filepath.Join(home, ".antigravity", "antigravity", "bin"),
-			filepath.Join(home, ".local", "bin"),
-			filepath.Join(home, ".claude", "bin"),
-			filepath.Join(home, ".claude", "local"),
-			filepath.Join(home, ".opencode", "bin"),
-			filepath.Join(home, ".npm-global", "bin"),
-			filepath.Join(home, ".pnpm"),
-			filepath.Join(home, "Library", "pnpm"),
-			filepath.Join(home, ".bun", "bin"),
-			filepath.Join(home, ".volta", "bin"),
-			filepath.Join(home, ".asdf", "shims"),
-			filepath.Join(home, ".mise", "shims"),
-			filepath.Join(home, "go", "bin"),
-			filepath.Join(home, ".cargo", "bin"),
-		)
-		for _, pat := range []string{
-			filepath.Join(home, ".nvm", "versions", "node", "*", "bin"),
-			filepath.Join(home, ".fnm", "node-versions", "*", "installation", "bin"),
-		} {
-			if matches, err := filepath.Glob(pat); err == nil {
-				raw = append(raw, matches...)
+	// Standard macOS / Windows / Node / Python / Go / Rust CLI directories
+	var common []string
+	if runtime.GOOS == "windows" {
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			common = append(common, filepath.Join(appData, "npm"))
+		}
+		if localApp := os.Getenv("LOCALAPPDATA"); localApp != "" {
+			common = append(common,
+				filepath.Join(localApp, "Programs", "Antigravity", "bin"),
+				filepath.Join(localApp, "pnpm"),
+				filepath.Join(localApp, "Microsoft", "WinGet", "Links"),
+			)
+		}
+		if home != "" {
+			common = append(common,
+				filepath.Join(home, ".antigravity", "bin"),
+				filepath.Join(home, ".local", "bin"),
+				filepath.Join(home, ".claude", "bin"),
+				filepath.Join(home, ".opencode", "bin"),
+				filepath.Join(home, ".bun", "bin"),
+				filepath.Join(home, ".volta", "bin"),
+				filepath.Join(home, "go", "bin"),
+				filepath.Join(home, ".cargo", "bin"),
+				filepath.Join(home, "scoop", "shims"),
+			)
+		}
+	} else {
+		common = []string{
+			"/opt/homebrew/bin",
+			"/opt/homebrew/sbin",
+			"/usr/local/bin",
+			"/Applications/Antigravity.app/Contents/Resources/app/bin",
+			"/usr/bin",
+			"/bin",
+		}
+		if home != "" {
+			common = append(common,
+				filepath.Join(home, ".antigravity", "bin"),
+				filepath.Join(home, ".antigravity", "antigravity", "bin"),
+				filepath.Join(home, ".local", "bin"),
+				filepath.Join(home, ".claude", "bin"),
+				filepath.Join(home, ".claude", "local"),
+				filepath.Join(home, ".opencode", "bin"),
+				filepath.Join(home, ".npm-global", "bin"),
+				filepath.Join(home, ".pnpm"),
+				filepath.Join(home, "Library", "pnpm"),
+				filepath.Join(home, ".bun", "bin"),
+				filepath.Join(home, ".volta", "bin"),
+				filepath.Join(home, ".asdf", "shims"),
+				filepath.Join(home, ".mise", "shims"),
+				filepath.Join(home, "go", "bin"),
+				filepath.Join(home, ".cargo", "bin"),
+			)
+			for _, pat := range []string{
+				filepath.Join(home, ".nvm", "versions", "node", "*", "bin"),
+				filepath.Join(home, ".fnm", "node-versions", "*", "installation", "bin"),
+			} {
+				if matches, err := filepath.Glob(pat); err == nil {
+					raw = append(raw, matches...)
+				}
 			}
 		}
 	}
@@ -274,11 +304,23 @@ func findCLIBinary(cmds []string, dirs []string) (cmdName, fullPath string) {
 		if bin == "" {
 			continue
 		}
-		for _, dir := range dirs {
-			cand := filepath.Join(dir, bin)
-			fi, err := os.Stat(cand)
-			if err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
-				return bin, cand
+		if runtime.GOOS == "windows" {
+			cands := []string{bin + ".exe", bin + ".cmd", bin + ".bat", bin}
+			for _, dir := range dirs {
+				for _, name := range cands {
+					cand := filepath.Join(dir, name)
+					if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+						return bin, cand
+					}
+				}
+			}
+		} else {
+			for _, dir := range dirs {
+				cand := filepath.Join(dir, bin)
+				fi, err := os.Stat(cand)
+				if err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
+					return bin, cand
+				}
 			}
 		}
 		if p, err := exec.LookPath(bin); err == nil {
@@ -294,6 +336,27 @@ func findCLIBinaryWithShell(cmds []string) (cmdName, fullPath string) {
 	dirs := refreshCLISearchDirs()
 	if c, p := findCLIBinary(cmds, dirs); p != "" {
 		return c, p
+	}
+	if runtime.GOOS == "windows" {
+		for _, bin := range cmds {
+			if bin == "" {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+			cmd := exec.CommandContext(ctx, "where.exe", bin)
+			configureProcessGroup(cmd)
+			out, err := cmd.Output()
+			cancel()
+			if err == nil {
+				for _, line := range strings.Split(string(out), "\n") {
+					resolved := strings.TrimSpace(line)
+					if resolved != "" && filepath.IsAbs(resolved) {
+						return bin, resolved
+					}
+				}
+			}
+		}
+		return "", ""
 	}
 	mergedPath := strings.Join(dirs, string(os.PathListSeparator))
 	for _, bin := range cmds {
@@ -317,9 +380,13 @@ func findCLIBinaryWithShell(cmds []string) (cmdName, fullPath string) {
 func probeCLIVersion(binPath string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, binPath, "--version").CombinedOutput()
+	cmd1 := exec.CommandContext(ctx, binPath, "--version")
+	configureProcessGroup(cmd1)
+	out, err := cmd1.CombinedOutput()
 	if err != nil && len(out) == 0 {
-		out, _ = exec.CommandContext(ctx, binPath, "-v").CombinedOutput()
+		cmd2 := exec.CommandContext(ctx, binPath, "-v")
+		configureProcessGroup(cmd2)
+		out, _ = cmd2.CombinedOutput()
 	}
 	text := strings.TrimSpace(string(out))
 	if text == "" {
@@ -340,7 +407,9 @@ func probeCLIVersion(binPath string) string {
 func probeOllamaModels(binPath string) []agent.ModelInfo {
 	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, binPath, "list").Output()
+	cmd := exec.CommandContext(ctx, binPath, "list")
+	configureProcessGroup(cmd)
+	out, err := cmd.Output()
 	if err != nil {
 		return nil
 	}
@@ -688,6 +757,10 @@ func (s *AppState) OpenCLILoginInTerminal(providerID string) {
 		}
 
 		go func(sc, name, lc string) {
+			if runtime.GOOS == "windows" {
+				_ = exec.Command("cmd.exe", "/C", "start", "cmd.exe", "/K", lc).Start()
+				return
+			}
 			escaped := strings.ReplaceAll(sc, `\`, `\\`)
 			escaped = strings.ReplaceAll(escaped, `"`, `\"`)
 			script := fmt.Sprintf(`tell application "Terminal"
@@ -703,13 +776,12 @@ end tell`, escaped)
 }
 
 func replaceEnvKey(env []string, key, val string) []string {
-	prefix := key + "="
 	out := make([]string, 0, len(env)+1)
 	replaced := false
 	for _, kv := range env {
-		if strings.HasPrefix(kv, prefix) {
+		if eq := strings.IndexByte(kv, '='); eq > 0 && strings.EqualFold(kv[:eq], key) {
 			if !replaced {
-				out = append(out, prefix+val)
+				out = append(out, kv[:eq]+"="+val)
 				replaced = true
 			}
 			continue
@@ -717,7 +789,7 @@ func replaceEnvKey(env []string, key, val string) []string {
 		out = append(out, kv)
 	}
 	if !replaced {
-		out = append(out, prefix+val)
+		out = append(out, key+"="+val)
 	}
 	return out
 }
@@ -807,8 +879,8 @@ func (s *AppState) RunCLIInstallOrUpdate(providerID string, isUpdate bool) {
 	go func() {
 		defer cancel()
 		mergedPath := strings.Join(dirs, string(os.PathListSeparator))
-		shellScript := fmt.Sprintf("export PATH=%q:\"$PATH\"; %s", mergedPath, cmdStr)
-		cmd := exec.CommandContext(ctx, "/bin/zsh", "-lc", shellScript)
+		cmd := buildShellExecCommand(ctx, mergedPath, "", cmdStr)
+		configureProcessGroup(cmd)
 		cmd.Env = replaceEnvKey(os.Environ(), "PATH", mergedPath)
 
 		prPipe, pwPipe := io.Pipe()
@@ -1152,24 +1224,13 @@ func probeCLIModelsForProvider(provID, binPath string, existing []agent.ModelInf
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, bin, args...)
+		configureProcessGroup(cmd)
 		dirs := cliSearchDirs()
 		if binDir := filepath.Dir(bin); binDir != "" && binDir != "." {
 			dirs = append([]string{binDir}, dirs...)
 		}
-		env := os.Environ()
 		pathVal := strings.Join(dirs, string(os.PathListSeparator))
-		replaced := false
-		for i, kv := range env {
-			if strings.HasPrefix(kv, "PATH=") {
-				env[i] = "PATH=" + pathVal
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			env = append(env, "PATH="+pathVal)
-		}
-		cmd.Env = env
+		cmd.Env = replaceEnvKey(os.Environ(), "PATH", pathVal)
 		return cmd.CombinedOutput()
 	}
 

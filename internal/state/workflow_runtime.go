@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -777,7 +778,13 @@ func (s *AppState) executeWorkflowDAG(
 				res.Output = outText
 			} else {
 				tctx, tcancel := context.WithTimeout(nctx, 60*time.Second)
-				cmd := exec.CommandContext(tctx, "sh", "-c", cmdStr)
+				var cmd *exec.Cmd
+				if runtime.GOOS == "windows" {
+					cmd = exec.CommandContext(tctx, "cmd.exe", "/C", cmdStr)
+				} else {
+					cmd = exec.CommandContext(tctx, "sh", "-c", cmdStr)
+				}
+				configureProcessGroup(cmd)
 				if workDir != "" {
 					cmd.Dir = workDir
 				}

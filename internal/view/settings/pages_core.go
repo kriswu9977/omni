@@ -1570,8 +1570,8 @@ func renderEnvPage(c *ui.Context, p theme.Palette, s *state.AppState) {
 		projName = pr.Name
 	}
 	setPage(c, p, i18n.L("环境", "Environment"),
-		fmt.Sprintf(i18n.L("创建 Worktree 或云端环境时，为 %s 准备依赖和环境变量。保存在 .omni/environment.json，可以提交到仓库与团队共享。",
-			"Prepares dependencies and env vars for %s when creating a Worktree or cloud workspace. Stored in .omni/environment.json."), projName))
+		fmt.Sprintf(i18n.L("创建 Worktree 环境时，为 %s 准备依赖和环境变量。保存在 .omni/environment.json，可以提交到仓库与团队共享。",
+			"Prepares dependencies and env vars for %s when creating a Worktree workspace. Stored in .omni/environment.json."), projName))
 
 	setCard(c, p, i18n.L("初始化脚本", "Setup Script"), "", nil, func() {
 		ui.Column(c).FillWidth().Padding(14, 16).Gap(6).Children(func() {
@@ -1631,7 +1631,6 @@ func renderEnvPage(c *ui.Context, p theme.Palette, s *state.AppState) {
 		setSelectRow(c, p, s, "env.defaultRun", i18n.L("新线程默认在哪里运行", "Where new threads run by default"), "", false, false, 180, []widgets.SelectOption{
 			{Value: "local", Label: i18n.L("本地工作区", "Local workspace")},
 			{Value: "worktree", Label: i18n.L("新 Worktree", "New Worktree")},
-			{Value: "cloud", Label: i18n.L("云端（预览）", "Cloud (Preview)")},
 		})
 		setSelectRow(c, p, s, "env.afterWorktree", i18n.L("Worktree 线程完成后", "After Worktree thread finishes"), "", false, true, 220, []widgets.SelectOption{
 			{Value: "保留，等待审查", Label: i18n.L("保留，等待审查", "Keep for review")},

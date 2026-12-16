@@ -28,6 +28,7 @@ func (s *AppState) runGitRaw(args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
+	configureProcessGroup(cmd)
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	text := strings.TrimSpace(string(out))

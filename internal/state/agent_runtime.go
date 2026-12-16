@@ -59,7 +59,7 @@ func (s *AppState) StartAgentTurn(th *Thread, text string, ctxCopy []agent.Conte
 		modeSuffix = " · " + i18n.L("规划模式", "Plan Mode")
 	}
 
-	msgID := fmt.Sprintf("a_%d", time.Now().UnixNano())
+	msgID := nextID("a")
 	reply := ThreadMessage{
 		ID:        msgID,
 		Role:      "agent",
@@ -267,7 +267,24 @@ func (s *AppState) stopThreadLocked(th *Thread, toast bool) bool {
 	th.TimeLabel = i18n.L("已中断", "Stopped")
 	s.Locks.Release(th.Workspace, th.ID)
 
-	// Mark any pending approval cards as denied/canceled
+	// Finalize any in-flight message timing / blocks & mark pending approval cards as denied
+	if len(th.Messages) > 0 {
+		last := &th.Messages[len(th.Messages)-1]
+		if last.Role == "agent" {
+			if !last.StartedAt.IsZero() && last.DurationSec == 0 {
+				last.DurationSec = time.Since(last.StartedAt).Seconds()
+			}
+			for bi := range last.Blocks {
+				b := &last.Blocks[bi]
+				if !b.Completed {
+					b.Completed = true
+					if !b.StartedAt.IsZero() && b.DurationSec == 0 {
+						b.DurationSec = time.Since(b.StartedAt).Seconds()
+					}
+				}
+			}
+		}
+	}
 	for mi := range th.Messages {
 		for bi := range th.Messages[mi].Blocks {
 			b := &th.Messages[mi].Blocks[bi]
@@ -299,6 +316,7 @@ func (s *AppState) RetryLastTurn(threadID string) {
 		if th.ID == threadID && strings.TrimSpace(th.LastPrompt) != "" {
 			s.ThreadID = th.ID
 			s.View = "thread"
+			th.ScrollToBottomSeq++
 			s.StartAgentTurn(th, th.LastPrompt, nil)
 			return
 		}
@@ -815,6 +833,22 @@ func (s *AppState) applyAgentEvent(th *Thread, msgID string, seq uint64, ev agen
 			}
 		}
 		s.NotifyVoiceAgentTurnEnded(th, msg, ev.Status)
+
+		// Auto-dequeue the next queued follow-up prompt once the current turn completes cleanly
+		if ev.Status != "canceled" && ev.Status != "failed" && len(th.QueuedPrompts) > 0 {
+			next := th.QueuedPrompts[0]
+			th.QueuedPrompts = th.QueuedPrompts[1:]
+			s.Locks.Acquire(th.Workspace, th.ID)
+			th.Messages = append(th.Messages, ThreadMessage{
+				ID:       nextID("m"),
+				Role:     "user",
+				Text:     next.Text,
+				Contexts: next.Contexts,
+			})
+			th.ScrollToBottomSeq++
+			s.StartAgentTurn(th, next.Text, next.Contexts)
+			return
+		}
 	}
 	s.Notify()
 }

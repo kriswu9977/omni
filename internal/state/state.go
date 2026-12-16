@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo/ui/editor"
@@ -325,8 +326,23 @@ type ThreadMessage struct {
 	DurationSec float64
 	TokensIn    int64
 	TokensOut   int64
-	CopiedAt    time.Time `json:"-"`
-	Blocks      []MessageBlock
+	CopiedAt      time.Time    `json:"-"`
+	GroupExpanded map[int]bool `json:"-"`
+	Blocks        []MessageBlock
+}
+
+// QueuedPrompt holds a follow-up user message queued while a thread is actively processing a turn (Claude-style queue).
+type QueuedPrompt struct {
+	ID        string
+	Text      string
+	Contexts  []agent.ContextRef
+	CreatedAt time.Time
+}
+
+var idSeq atomic.Uint64
+
+func nextID(prefix string) string {
+	return fmt.Sprintf("%s_%d_%d", prefix, time.Now().UnixNano(), idSeq.Add(1))
 }
 
 // Thread models an Agent conversation thread (F-TH-01~16).
@@ -365,8 +381,10 @@ type Thread struct {
 	AttemptTag    string
 	From          string
 	Attached      []workspace.AttachedRef
-	Messages      []ThreadMessage
-	ActiveSession agent.Session      `json:"-"`
+	Messages          []ThreadMessage
+	QueuedPrompts     []QueuedPrompt     `json:"-"`
+	ScrollToBottomSeq uint64             `json:"-"`
+	ActiveSession     agent.Session      `json:"-"`
 	CancelTurn    context.CancelFunc `json:"-"`
 	RunSeq        uint64             `json:"-"`
 	TurnEdited    []ChangeFileRef    `json:"-"`
@@ -2045,7 +2063,7 @@ func (s *AppState) SwitchWorkspace(wsID workspace.ID) {
 	} else {
 		s.CommitMsg = ""
 	}
-	// Reset Changes / Git view filters so old project diffs NEVER linger after switching projects
+	// Reset Changes / Git view filters so old project diffs & branches NEVER linger after switching projects
 	if prevProj != ws.Project {
 		s.ChangesThreadFilter = "all"
 		s.ChangesCollapsedDirs = map[string]bool{}
@@ -2053,6 +2071,11 @@ func (s *AppState) SwitchWorkspace(wsID workspace.ID) {
 		s.ActiveGitRepo = ""
 		s.GitRepoFilter = ""
 		s.GitBranchFilter = ""
+		s.GitLocal = nil
+		s.GitRemote = nil
+		s.GitTags = nil
+		s.GitStashes = nil
+		s.GitCommits = nil
 		s.GitCompareTitle = ""
 		s.GitCompareDiff = ""
 		s.DiffSelected = ""
@@ -2069,6 +2092,11 @@ func (s *AppState) SwitchWorkspace(wsID workspace.ID) {
 	}
 	if pr := s.ProjectByID(ws.Project); pr != nil && pr.DiskBacked && ws.Dir != "" {
 		s.restoreGitCacheOrRefreshAsync(ws.ID, false)
+	}
+	if s.ActiveEnv != "local" {
+		if hasGit, _, _, _ := s.ActiveGitState(); !hasGit || s.ActiveEnv != "worktree" {
+			s.ActiveEnv = "local"
+		}
 	}
 	// Open most recent thread belonging to this workspace
 	for _, t := range s.Threads {
@@ -2349,7 +2377,7 @@ func (s *AppState) SetEffortByAlias(arg string) bool {
 	return true
 }
 
-// SetEnvByAlias sets execution environment via slash command (/local, /worktree, /cloud).
+// SetEnvByAlias sets execution environment via slash command (/local, /worktree).
 func (s *AppState) SetEnvByAlias(arg string) bool {
 	switch strings.ToLower(strings.TrimSpace(arg)) {
 	case "local", "本地":
@@ -2357,12 +2385,13 @@ func (s *AppState) SetEnvByAlias(arg string) bool {
 		s.Toast("ok", i18n.L("执行环境已切换为：本地 (Local)", "Environment switched to Local"))
 		return true
 	case "worktree", "wt":
+		if hasGit, _, _, _ := s.ActiveGitState(); !hasGit {
+			s.ActiveEnv = "local"
+			s.Toast("warn", i18n.L("当前项目未使用 Git，仅支持本地模式", "Current project is not a Git repository; only Local mode is supported"))
+			return false
+		}
 		s.ActiveEnv = "worktree"
 		s.Toast("ok", i18n.L("执行环境已切换为：Worktree 独立分支", "Environment switched to Worktree"))
-		return true
-	case "cloud", "云端":
-		s.ActiveEnv = "cloud"
-		s.Toast("ok", i18n.L("执行环境已切换为：云端 (Cloud)", "Environment switched to Cloud"))
 		return true
 	}
 	return false
@@ -2388,8 +2417,31 @@ func (s *AppState) SwitchModelByQuery(query string) bool {
 	return false
 }
 
+// IsThreadBusy reports whether th has a live in-flight Agent turn (running or actively awaiting approval).
+func (s *AppState) IsThreadBusy(th *Thread) bool {
+	if th == nil {
+		return false
+	}
+	if th.ActiveSession != nil || th.CancelTurn != nil {
+		return true
+	}
+	return th.Status == "running"
+}
+
 // SubmitComposer sends a user message in the active thread (or creates a new thread when on newthread view).
+// When the active thread is already processing a turn, the follow-up message is queued (Claude style)
+// instead of killing the in-flight Agent run.
 func (s *AppState) SubmitComposer(text string) {
+	s.submitComposerWithMode(text, false)
+}
+
+// SubmitComposerImmediate submits text immediately — if the active thread is busy, it interrupts
+// the current turn cleanly (preserving partial output) and starts the new prompt right away (⌘⏎).
+func (s *AppState) SubmitComposerImmediate(text string) {
+	s.submitComposerWithMode(text, true)
+}
+
+func (s *AppState) submitComposerWithMode(text string, interruptIfBusy bool) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		hasImg := false
@@ -2501,7 +2553,7 @@ func (s *AppState) SubmitComposer(text string) {
 			s.Modal = ModalPermMenu
 			finishCmdOnly()
 			return
-		case "/local", "/worktree", "/cloud":
+		case "/local", "/worktree":
 			s.SetEnvByAlias(strings.TrimPrefix(cmd, "/"))
 			if rest == "" {
 				finishCmdOnly()
@@ -2596,9 +2648,14 @@ func (s *AppState) SubmitComposer(text string) {
 
 	var th *Thread
 	if s.View == "newthread" {
+		if s.ActiveEnv != "local" {
+			if hasGit, _, _, _ := s.ActiveGitState(); !hasGit || s.ActiveEnv != "worktree" {
+				s.ActiveEnv = "local"
+			}
+		}
 		ws := s.ActiveWorkspace()
 		wsID := s.Win.Workspace
-		branch := "main"
+		branch := ""
 		if p := s.ActiveProject(); p != nil {
 			branch = p.Branch
 		}
@@ -2610,7 +2667,7 @@ func (s *AppState) SubmitComposer(text string) {
 			title = string([]rune(title)[:26]) + "…"
 		}
 		th = &Thread{
-			ID:        fmt.Sprintf("t_%d", time.Now().UnixNano()%100000),
+			ID:        nextID("t"),
 			Project:   s.ProjectID,
 			Title:     title,
 			Status:    "done",
@@ -2631,6 +2688,31 @@ func (s *AppState) SubmitComposer(text string) {
 	}
 	if th == nil {
 		return
+	}
+
+	// Claude-style mid-turn handling: when the active thread is already running or awaiting approval,
+	// default submission queues the follow-up message cleanly without killing the in-flight run;
+	// explicit interrupt mode (⌘⏎) stops the active turn (preserving partial output) and dispatches immediately.
+	if s.IsThreadBusy(th) {
+		ctxCopy := make([]agent.ContextRef, len(s.DraftCtx))
+		copy(ctxCopy, s.DraftCtx)
+		if !interruptIfBusy {
+			th.QueuedPrompts = append(th.QueuedPrompts, QueuedPrompt{
+				ID:        nextID("q"),
+				Text:      text,
+				Contexts:  ctxCopy,
+				CreatedAt: time.Now(),
+			})
+			th.ScrollToBottomSeq++
+			s.DraftText = ""
+			s.DraftCtx = nil
+			s.SuggestOpen = ""
+			s.SuggestDismissedText = ""
+			s.ComposerFocus = true
+			s.Notify()
+			return
+		}
+		s.stopThreadLocked(th, false)
 	}
 
 	// Enforce WriteLocks (F-WS-20): when another live thread holds the write lock on target workspace,
@@ -2662,17 +2744,112 @@ func (s *AppState) SubmitComposer(text string) {
 	ctxCopy := make([]agent.ContextRef, len(s.DraftCtx))
 	copy(ctxCopy, s.DraftCtx)
 	th.Messages = append(th.Messages, ThreadMessage{
-		ID:       fmt.Sprintf("m_%d", time.Now().UnixNano()),
+		ID:       nextID("m"),
 		Role:     "user",
 		Text:     text,
 		Contexts: ctxCopy,
 	})
+	th.ScrollToBottomSeq++
 	s.DraftText = ""
 	s.DraftCtx = nil
 	s.SuggestOpen = ""
+	s.SuggestDismissedText = ""
 
 	// Dispatch to the real Agent execution engine (CLI subprocess stream or API/Ollama tool loop)
 	s.StartAgentTurn(th, text, ctxCopy)
+}
+
+// SendQueuedNow interrupts any active run on threadID (preserving partial output) and immediately dispatches queueID.
+func (s *AppState) SendQueuedNow(threadID, queueID string) bool {
+	var th *Thread
+	for _, t := range s.Threads {
+		if t.ID == threadID {
+			th = t
+			break
+		}
+	}
+	if th == nil {
+		return false
+	}
+	idx := -1
+	for i := range th.QueuedPrompts {
+		if th.QueuedPrompts[i].ID == queueID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return false
+	}
+	item := th.QueuedPrompts[idx]
+	th.QueuedPrompts = append(th.QueuedPrompts[:idx], th.QueuedPrompts[idx+1:]...)
+	if s.IsThreadBusy(th) {
+		s.stopThreadLocked(th, false)
+	}
+	s.Locks.Acquire(th.Workspace, th.ID)
+	th.Messages = append(th.Messages, ThreadMessage{
+		ID:       nextID("m"),
+		Role:     "user",
+		Text:     item.Text,
+		Contexts: item.Contexts,
+	})
+	th.ScrollToBottomSeq++
+	s.StartAgentTurn(th, item.Text, item.Contexts)
+	return true
+}
+
+// EditQueuedPrompt pulls a queued prompt back into the Composer input for editing and removes it from the queue.
+func (s *AppState) EditQueuedPrompt(threadID, queueID string) bool {
+	var th *Thread
+	for _, t := range s.Threads {
+		if t.ID == threadID {
+			th = t
+			break
+		}
+	}
+	if th == nil {
+		return false
+	}
+	idx := -1
+	for i := range th.QueuedPrompts {
+		if th.QueuedPrompts[i].ID == queueID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return false
+	}
+	item := th.QueuedPrompts[idx]
+	th.QueuedPrompts = append(th.QueuedPrompts[:idx], th.QueuedPrompts[idx+1:]...)
+	if strings.TrimSpace(s.DraftText) == "" {
+		s.DraftText = item.Text
+	} else if strings.TrimSpace(item.Text) != "" {
+		s.DraftText = item.Text + "\n" + s.DraftText
+	}
+	if len(item.Contexts) > 0 {
+		s.DraftCtx = append(s.DraftCtx, item.Contexts...)
+	}
+	s.ComposerFocus = true
+	s.Notify()
+	return true
+}
+
+// RemoveQueuedPrompt deletes a queued follow-up prompt without affecting the active Agent run.
+func (s *AppState) RemoveQueuedPrompt(threadID, queueID string) bool {
+	for _, th := range s.Threads {
+		if th.ID != threadID {
+			continue
+		}
+		for i := range th.QueuedPrompts {
+			if th.QueuedPrompts[i].ID == queueID {
+				th.QueuedPrompts = append(th.QueuedPrompts[:i], th.QueuedPrompts[i+1:]...)
+				s.Notify()
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ResolveApproval approves or denies a pending approval card in threadID (F-TH-13).

@@ -2219,6 +2219,9 @@ func TestAgentComposerResponsiveAndSlashModeSwitching(t *testing.T) {
 	a.State.SetLocale("zh-CN")
 	root := t.TempDir()
 	_ = os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("# Repository Guidelines\n"), 0o644)
+	if err := gitx.New(root).Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if err := a.State.OpenLocalProject(root); err != nil {
 		t.Fatal(err)
 	}
@@ -5755,7 +5758,10 @@ func TestChatDialogSuggestionsAndMultiImagePicker(t *testing.T) {
 		t.Fatalf("expected follow-up suggestions hidden after dismiss")
 	}
 
-	// 3. Direct toolbar Image Picker button ("选择图片") supports multi-select (.png + .jpg) & Lightbox navigation
+	// 3. Standalone image upload icon is removed; '+' menu ("选择本地图片…") supports multi-select (.png + .jpg) & Lightbox navigation
+	if _, ok := tt.Find("选择图片"); ok {
+		t.Fatalf("expected redundant standalone image upload icon removed from composer toolbar")
+	}
 	tmpDir := t.TempDir()
 	pngPath := filepath.Join(tmpDir, "shot1.png")
 	jpgPath := filepath.Join(tmpDir, "photo2.jpg")
@@ -5782,8 +5788,12 @@ func TestChatDialogSuggestionsAndMultiImagePicker(t *testing.T) {
 	a.State.PickImages = func(_ string, _ string, onPicked func([]string)) {
 		onPicked([]string{pngPath, jpgPath})
 	}
-	if err := tt.Click("选择图片"); err != nil {
-		t.Fatalf("click toolbar image picker button failed: %v", err)
+	if err := tt.Click("添加图片与上下文附件 (@ 文件 / # 资源)"); err != nil {
+		t.Fatalf("click '+' attach menu button failed: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("选择本地图片…"); err != nil {
+		t.Fatalf("click '选择本地图片…' in '+' menu failed: %v", err)
 	}
 	tt.Frame()
 	if len(a.State.DraftCtx) != 2 {
@@ -5873,5 +5883,639 @@ func TestWorkflowEditorSidePanelCollapseExpand(t *testing.T) {
 	}
 	if !a.State.WfInspectorOpen || !tt.HasText("工作流配置") {
 		t.Fatalf("expected right inspector re-expanded")
+	}
+}
+
+func TestTitleBarCleanupComposerGitFooterAndNoCloud(t *testing.T) {
+	a := New()
+	a.State.SetLocale("zh-CN")
+	a.State.SetIDEHidden(true)
+
+	// 1. Open a real Git repository project
+	gitDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(gitDir, "README.md"), []byte("# Git Repo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitx.New(gitDir).Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.State.OpenLocalProject(gitDir); err != nil {
+		t.Fatal(err)
+	}
+	a.State.View = "newthread"
+
+	tt := ui.NewTester(a.View, 1440, 900)
+	tt.Frame()
+	maybeSavePNG(tt, "omni-git-composer-footer.png")
+
+	// TitleBar must NOT hold project switcher or Git controls (they live in StatusBar & Composer footer now)
+	projRect, ok := tt.Find("切换项目与工作区")
+	if !ok {
+		t.Fatalf("expected StatusBar project switcher button")
+	}
+	if projRect.Y <= dock.TitleBarHeight {
+		t.Fatalf("expected project switcher removed from TitleBar (y=%.1f <= %.1f)", projRect.Y, dock.TitleBarHeight)
+	}
+
+	brRect, ok := tt.Find("Git 分支")
+	if !ok {
+		t.Fatalf("expected Git branch picker below composer for Git repo")
+	}
+	if brRect.Y <= dock.TitleBarHeight {
+		t.Fatalf("expected Git branch picker moved out of TitleBar below composer (y=%.1f)", brRect.Y)
+	}
+	updRect, ok := tt.Find("更新项目 (⌘T)")
+	if !ok || updRect.Y <= dock.TitleBarHeight {
+		t.Fatalf("expected Git update quick action below composer, ok=%v rect=%+v", ok, updRect)
+	}
+	if pushRect, ok := tt.Find("推送 (⌘⇧K)"); !ok || pushRect.Y <= dock.TitleBarHeight {
+		t.Fatalf("expected Git push quick action below composer, ok=%v rect=%+v", ok, pushRect)
+	}
+
+	// Cloud option must be gone everywhere in Composer footer
+	if tt.HasText("云端") {
+		t.Fatalf("expected Cloud option removed from composer footer, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("本地") || !tt.HasText("Worktree") {
+		t.Fatalf("expected Local & Worktree options visible for Git repo, texts=%v", tt.Texts())
+	}
+	if a.State.SetEnvByAlias("cloud") {
+		t.Fatalf("expected SetEnvByAlias('cloud') to be rejected")
+	}
+
+	// Clicking StatusBar project switcher opens ModalProjectMenu
+	if err := tt.Click("切换项目与工作区"); err != nil {
+		t.Fatalf("click StatusBar project switcher failed: %v", err)
+	}
+	if a.State.Modal != state.ModalProjectMenu {
+		t.Fatalf("expected ModalProjectMenu after clicking StatusBar project switcher, got %v", a.State.Modal)
+	}
+	a.State.Modal = state.ModalNone
+	tt.Frame()
+
+	// Clicking Composer footer Git branch picker opens ModalBranchPopup
+	if err := tt.Click("Git 分支"); err != nil {
+		t.Fatalf("click Composer footer Git branch picker failed: %v", err)
+	}
+	if a.State.Modal != state.ModalBranchPopup {
+		t.Fatalf("expected ModalBranchPopup after clicking Composer footer branch picker, got %v", a.State.Modal)
+	}
+	a.State.Modal = state.ModalNone
+	tt.Frame()
+
+	// Switch to Worktree on Git repo, then open a NON-Git project -> must reset to local & hide all Git/Worktree controls!
+	if !a.State.SetEnvByAlias("worktree") || a.State.ActiveEnv != "worktree" {
+		t.Fatalf("expected worktree enabled on Git repo, got %q", a.State.ActiveEnv)
+	}
+
+	nonGitDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(nonGitDir, "notes.md"), []byte("# Plain folder\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.State.OpenLocalProject(nonGitDir); err != nil {
+		t.Fatal(err)
+	}
+	a.State.View = "newthread"
+	a.State.Toasts = nil
+	tt.Frame()
+	maybeSavePNG(tt, "omni-nongit-composer-footer.png")
+
+	if a.State.ActiveEnv != "local" {
+		t.Fatalf("expected non-Git project to fall back to local env, got %q", a.State.ActiveEnv)
+	}
+	if a.State.SetEnvByAlias("worktree") {
+		t.Fatalf("expected SetEnvByAlias('worktree') to be rejected on non-Git project")
+	}
+	if _, ok := tt.Find("Git 分支"); ok {
+		t.Fatalf("expected Git branch picker hidden for non-Git project")
+	}
+	if _, ok := tt.Find("更新项目 (⌘T)"); ok {
+		t.Fatalf("expected Git update button hidden for non-Git project")
+	}
+	if _, ok := tt.Find("本地"); ok {
+		t.Fatalf("expected Local env segmented button hidden on non-Git project")
+	}
+	if _, ok := tt.Find("Worktree"); ok {
+		t.Fatalf("expected Worktree env segmented button hidden on non-Git project")
+	}
+	if tt.HasText("Worktree") || tt.HasText("云端") || tt.HasText("启用 Git…") {
+		t.Fatalf("expected Worktree/Cloud/Enable Git completely hidden on non-Git project, texts=%v", tt.Texts())
+	}
+
+	// Verify Settings (Environment + Advanced) and New Automation modal no longer expose Cloud workspaces
+	a.State.Modal = state.ModalSettings
+	a.State.SettingsPage = "env"
+	tt.Frame()
+	if tt.HasText("云端（预览）") {
+		t.Fatalf("expected Cloud option removed from Environment settings")
+	}
+	a.State.SettingsPage = "advanced"
+	tt.Frame()
+	if tt.HasText("云端运行环境") {
+		t.Fatalf("expected Cloud workspaces removed from Advanced settings")
+	}
+	a.State.OpenNewAutomationModal("")
+	tt.Frame()
+	if tt.HasText("云端") {
+		t.Fatalf("expected Cloud env removed from New Automation modal")
+	}
+}
+
+type gateAgentDriver struct {
+	mu      sync.Mutex
+	prompts []string
+	gates   []chan struct{}
+	started chan string
+}
+
+func (d *gateAgentDriver) ID() string                                          { return "gate" }
+func (d *gateAgentDriver) Detect(_ context.Context) agent.Availability         { return agent.Availability{Status: "ok"} }
+func (d *gateAgentDriver) Models(_ context.Context) ([]agent.ModelInfo, error) { return nil, nil }
+func (d *gateAgentDriver) Start(_ context.Context, opts agent.StartOptions) (agent.Session, error) {
+	return &gateAgentSession{d: d, opts: opts}, nil
+}
+
+type gateAgentSession struct {
+	d    *gateAgentDriver
+	opts agent.StartOptions
+}
+
+func (s *gateAgentSession) Send(ctx context.Context, turn agent.UserTurn) error {
+	s.d.mu.Lock()
+	idx := len(s.d.prompts)
+	s.d.prompts = append(s.d.prompts, turn.Text)
+	var gate chan struct{}
+	if idx < len(s.d.gates) {
+		gate = s.d.gates[idx]
+	}
+	s.d.mu.Unlock()
+
+	s.opts.OnEvent(agent.Event{Kind: agent.EvTurnStarted})
+	s.opts.OnEvent(agent.Event{Kind: agent.EvItemStarted, ItemID: "g1", ItemKind: "text"})
+	s.opts.OnEvent(agent.Event{Kind: agent.EvItemDelta, ItemID: "g1", ItemKind: "text", Text: "正在处理：" + turn.Text})
+	if s.d.started != nil {
+		select {
+		case s.d.started <- turn.Text:
+		default:
+		}
+	}
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			s.opts.OnEvent(agent.Event{Kind: agent.EvTurnEnded, Status: "canceled"})
+			return ctx.Err()
+		}
+	}
+	s.opts.OnEvent(agent.Event{Kind: agent.EvItemCompleted, ItemID: "g1", ItemKind: "text", Text: "已完成：" + turn.Text})
+	s.opts.OnEvent(agent.Event{Kind: agent.EvTurnEnded, Status: "done"})
+	return nil
+}
+func (s *gateAgentSession) Steer(_ context.Context, _ string) error   { return nil }
+func (s *gateAgentSession) Interrupt() error                          { return nil }
+func (s *gateAgentSession) Resolve(_ string, _ policy.Decision) error { return nil }
+func (s *gateAgentSession) Close() error                              { return nil }
+
+func TestClaudeChatAestheticAndRunningTurnQueueSteer(t *testing.T) {
+	a := New()
+	a.State.SetLocale("zh-CN")
+	a.State.SetIDEHidden(true)
+
+	projDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(projDir, "main.go"), []byte("package main\n"), 0o644)
+	if err := gitx.New(projDir).Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.State.OpenLocalProject(projDir); err != nil {
+		t.Fatal(err)
+	}
+
+	g1, g2, g3, g4 := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	drv := &gateAgentDriver{
+		gates:   []chan struct{}{g1, g2, g3, g4},
+		started: make(chan string, 16),
+	}
+	a.State.AgentDriverFactory = func(prov *state.Provider, apiKey string) (agent.Driver, error) {
+		return drv, nil
+	}
+
+	tt := ui.NewTester(a.View, 1440, 900)
+	a.State.View = "newthread"
+	a.State.SubmitComposer("第一轮：分析核心架构")
+
+	// Wait for turn 1 to start streaming
+	select {
+	case got := <-drv.started:
+		if got != "第一轮：分析核心架构" {
+			t.Fatalf("unexpected turn 1 prompt: %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for turn 1 to start")
+	}
+
+	// 1. While turn 1 is running, typing draft text shows BOTH Stop ("停止生成") AND Queue ("排队发送")!
+	a.State.AgentMu.Lock()
+	a.State.DraftText = "第二轮：顺便补充单元测试"
+	tt.Frame()
+	a.State.AgentMu.Unlock()
+	if _, ok := tt.Find("停止生成"); !ok {
+		t.Fatalf("expected Stop button while turn 1 is running")
+	}
+	if _, ok := tt.Find("排队发送"); !ok {
+		t.Fatalf("expected Queue Send button beside Stop when draft has text")
+	}
+
+	// 2. Clicking Queue Send (or pressing Enter) queues message WITHOUT killing turn 1!
+	a.State.AgentMu.Lock()
+	errClick := tt.Click("排队发送")
+	a.State.AgentMu.Unlock()
+	if errClick != nil {
+		t.Fatalf("click 排队发送 failed: %v", errClick)
+	}
+	a.State.AgentMu.Lock()
+	th := a.State.ActiveThread()
+	qLen := len(th.QueuedPrompts)
+	st1 := th.Status
+	tt.Frame()
+	a.State.AgentMu.Unlock()
+	if st1 != "running" || qLen != 1 {
+		t.Fatalf("expected turn 1 still running with 1 queued prompt, got status=%q queued=%d", st1, qLen)
+	}
+	if !tt.HasText("待发送队列 (1)") || !tt.HasText("第二轮：顺便补充单元测试") || !tt.HasText("立即发送") {
+		t.Fatalf("expected Claude-style queued prompts tray above composer, texts=%v", tt.Texts())
+	}
+	maybeSavePNG(tt, "omni-claude-queue-running.png")
+
+	// 3. Clicking Edit pulls queued prompt back into DraftText & clears queue; re-queue it
+	a.State.AgentMu.Lock()
+	errEdit := tt.Click("编辑排队消息")
+	a.State.AgentMu.Unlock()
+	if errEdit != nil {
+		t.Fatalf("click 编辑排队消息 failed: %v", errEdit)
+	}
+	if a.State.DraftText != "第二轮：顺便补充单元测试" || len(th.QueuedPrompts) != 0 {
+		t.Fatalf("expected edit to pull prompt back into composer, draft=%q queued=%d", a.State.DraftText, len(th.QueuedPrompts))
+	}
+	a.State.SubmitComposer(a.State.DraftText)
+	if len(th.QueuedPrompts) != 1 {
+		t.Fatalf("expected re-queued prompt, got %d", len(th.QueuedPrompts))
+	}
+
+	// 4. Finish turn 1 naturally -> turn 2 MUST auto-dequeue and start!
+	close(g1)
+	select {
+	case got := <-drv.started:
+		if got != "第二轮：顺便补充单元测试" {
+			t.Fatalf("expected turn 2 auto-dequeued, got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for auto-dequeued turn 2 to start")
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		a.State.AgentMu.Lock()
+		defer a.State.AgentMu.Unlock()
+		return len(th.QueuedPrompts) == 0 && th.Status == "running" && len(th.Messages) >= 4
+	})
+
+	// 5. While turn 2 is running, queue turn 3 and click "立即发送排队消息" -> interrupts turn 2 & runs turn 3 immediately!
+	a.State.AgentMu.Lock()
+	a.State.SubmitComposer("第三轮：立即插队改方案")
+	tt.Frame()
+	a.State.AgentMu.Unlock()
+	a.State.AgentMu.Lock()
+	errNow := tt.Click("立即发送排队消息")
+	a.State.AgentMu.Unlock()
+	if errNow != nil {
+		t.Fatalf("click 立即发送排队消息 failed: %v", errNow)
+	}
+	select {
+	case got := <-drv.started:
+		if got != "第三轮：立即插队改方案" {
+			t.Fatalf("expected turn 3 to interrupt & start immediately, got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for interrupted turn 3 to start")
+	}
+
+	// 6. While turn 3 is running, queue turn 4 then click Stop ("停止生成") -> turn 3 stops, queued turn 4 is PRESERVED!
+	a.State.AgentMu.Lock()
+	a.State.SubmitComposer("第四轮：停止后仍保留在队列")
+	tt.Frame()
+	a.State.AgentMu.Unlock()
+	a.State.AgentMu.Lock()
+	errStop := tt.Click("停止生成")
+	a.State.AgentMu.Unlock()
+	if errStop != nil {
+		t.Fatalf("click 停止生成 failed: %v", errStop)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		a.State.AgentMu.Lock()
+		defer a.State.AgentMu.Unlock()
+		return th.Status == "idle"
+	})
+	a.State.AgentMu.Lock()
+	preserved := len(th.QueuedPrompts) == 1 && th.QueuedPrompts[0].Text == "第四轮：停止后仍保留在队列"
+	a.State.AgentMu.Unlock()
+	if !preserved {
+		t.Fatalf("expected queued turn 4 preserved after manual Stop, got %+v", th.QueuedPrompts)
+	}
+
+	// 7. Clicking Remove removes queued prompt cleanly; clean up gates
+	a.State.AgentMu.Lock()
+	tt.Frame()
+	errRm := tt.Click("移除排队消息")
+	a.State.AgentMu.Unlock()
+	if errRm != nil {
+		t.Fatalf("click 移除排队消息 failed: %v", errRm)
+	}
+	if len(th.QueuedPrompts) != 0 {
+		t.Fatalf("expected queue cleared after remove, got %d", len(th.QueuedPrompts))
+	}
+	close(g2)
+	close(g3)
+	close(g4)
+}
+
+func TestThreadAutoScrollOnSendStreamAndUserScrollUp(t *testing.T) {
+	a := New()
+	a.State.SetLocale("zh-CN")
+	a.State.SetIDEHidden(true)
+
+	projDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(projDir, "main.go"), []byte("package main\n"), 0o644)
+	if err := a.State.OpenLocalProject(projDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a long conversation that overflows the 900px viewport substantially
+	var msgs []state.ThreadMessage
+	for i := 1; i <= 10; i++ {
+		msgs = append(msgs,
+			state.ThreadMessage{
+				ID:   fmt.Sprintf("hist_u_%d", i),
+				Role: "user",
+				Text: fmt.Sprintf("历史问题 #%d：请详细分析模块 %d 的并发设计与边界情况", i, i),
+			},
+			state.ThreadMessage{
+				ID:       fmt.Sprintf("hist_a_%d", i),
+				Role:     "agent",
+				Provider: a.State.ActiveProv,
+				Model:    a.State.ActiveModel,
+				Blocks: []state.MessageBlock{{
+					Kind:      "text",
+					Completed: true,
+					Text:      fmt.Sprintf("### 模块 %d 分析\n1. 检查锁粒度与上下文取消路径。\n2. 验证错误回滚与重试幂等性。\n3. 补充竞态检测测试。", i),
+				}},
+			},
+		)
+	}
+	th := &state.Thread{
+		ID:        "th-autoscroll-test",
+		Project:   a.State.ProjectID,
+		Title:     "长对话自动滚底测试",
+		Status:    "done",
+		Provider:  a.State.ActiveProv,
+		Model:     a.State.ActiveModel,
+		Workspace: a.State.Win.Workspace,
+		Messages:  msgs,
+	}
+	a.State.Threads = []*state.Thread{th}
+	a.State.ThreadID = th.ID
+	a.State.View = "thread"
+
+	turnSeq := 0
+	a.State.AgentDriverFactory = func(prov *state.Provider, apiKey string) (agent.Driver, error) {
+		turnSeq++
+		marker := fmt.Sprintf("TAIL_SENTINEL_TURN_%d", turnSeq)
+		longReply := fmt.Sprintf("### 最终详细结论 #%d\n", turnSeq) + strings.Repeat("- 逐项检查边界条件与流式渲染滚底表现。\n", 18) + "\n**" + marker + "**"
+		return &stubAgentDriver{replyText: longReply}, nil
+	}
+
+	tt := ui.NewTester(a.View, 1440, 900)
+	tt.Frame()
+	tt.Frame()
+	maybeSavePNG(tt, "omni-autoscroll-initial.png")
+
+	compRect, ok := tt.Find("Agent 输入框")
+	if !ok {
+		t.Fatal("expected composer input in thread view")
+	}
+	firstHistRect, _ := tt.Find("历史问题 #1：请详细分析模块 1 的并发设计与边界情况")
+	// 1. Opening a long thread immediately shows the latest message above the composer
+	lastHistRect, ok := tt.Find("历史问题 #10：请详细分析模块 10 的并发设计与边界情况")
+	if !ok {
+		t.Fatal("expected latest historical user message rendered")
+	}
+	t.Logf("firstHist=%+v lastHist=%+v comp=%+v", firstHistRect, lastHistRect, compRect)
+	if lastHistRect.Y < 80 || lastHistRect.Y > compRect.Y {
+		t.Fatalf("expected initial scroll at bottom so latest message is visible (y=%.1f, composerY=%.1f)", lastHistRect.Y, compRect.Y)
+	}
+
+	// 2. Scroll UP substantially -> "回到底部" floating button appears & clicking it smoothly jumps back to bottom
+	tt.Move(720, 320)
+	for range 6 {
+		tt.Scroll(720, 320, 0, -240)
+	}
+	tt.Frame()
+	if _, ok := tt.Find("回到底部"); !ok {
+		t.Fatalf("expected floating Scroll to Bottom button after user scrolls up, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("回到底部"); err != nil {
+		t.Fatalf("click 回到底部 failed: %v", err)
+	}
+	for range 20 {
+		tt.Advance(25 * time.Millisecond)
+	}
+	if _, ok := tt.Find("回到底部"); ok {
+		t.Fatalf("expected Scroll to Bottom button hidden after clicking it")
+	}
+	lastHistBack, ok := tt.Find("历史问题 #10：请详细分析模块 10 的并发设计与边界情况")
+	if !ok || lastHistBack.Y < 80 || lastHistBack.Y > compRect.Y {
+		t.Fatalf("expected latest history visible after clicking Scroll to Bottom (rect=%+v, composerY=%.1f)", lastHistBack, compRect.Y)
+	}
+
+	// 3. Scroll up again, then send a brand-new message via clicking "发送给 Agent" -> MUST jump straight to newest message block!
+	tt.Move(720, 320)
+	for range 6 {
+		tt.Scroll(720, 320, 0, -240)
+	}
+	tt.Frame()
+	if _, ok := tt.Find("回到底部"); !ok {
+		t.Fatalf("expected floating Scroll to Bottom button before send")
+	}
+	a.State.DraftText = "最新发送的问题：请输出完整总结"
+	tt.Frame()
+	if err := tt.Click("发送给 Agent"); err != nil {
+		t.Fatalf("click 发送给 Agent failed: %v", err)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		a.State.AgentMu.Lock()
+		defer a.State.AgentMu.Unlock()
+		return th.Status == "done" && len(th.Messages) >= 22
+	})
+	// Advance virtual clock in 25ms steps across markdown.Stream's full reveal window after EvTurnEnded
+	// to prove sticky-bottom NEVER detaches while multi-frame reveal grows MaxY!
+	for range 24 {
+		a.State.AgentMu.Lock()
+		tt.Advance(25 * time.Millisecond)
+		a.State.AgentMu.Unlock()
+	}
+	maybeSavePNG(tt, "omni-autoscroll-after-send.png")
+
+	compRectAfter, _ := tt.Find("Agent 输入框")
+	tailRect, ok := tt.Find("TAIL_SENTINEL_TURN_1")
+	if !ok {
+		t.Fatalf("expected newest reply tail marker rendered, texts=%v", tt.Texts())
+	}
+	if tailRect.Y < 80 || tailRect.Y+tailRect.H > compRectAfter.Y+8 {
+		t.Fatalf("expected newest reply tail strictly visible above composer after send (tailY=%.1f..%.1f, composerY=%.1f)",
+			tailRect.Y, tailRect.Y+tailRect.H, compRectAfter.Y)
+	}
+	if _, ok := tt.Find("回到底部"); ok {
+		t.Fatalf("expected Scroll to Bottom button hidden once auto-scrolled to latest message")
+	}
+
+	// 4. Scroll up again, then submit via Enter key in composer -> MUST also snap straight to newest message!
+	tt.Move(720, 320)
+	for range 6 {
+		tt.Scroll(720, 320, 0, -240)
+	}
+	tt.Frame()
+	if _, ok := tt.Find("回到底部"); !ok {
+		t.Fatalf("expected Scroll to Bottom button after second scroll up")
+	}
+	if err := tt.Click("Agent 输入框"); err != nil {
+		t.Fatalf("click composer input failed: %v", err)
+	}
+	tt.Type("回车发送验证：定位到最新块")
+	tt.Key(0, ui.KeyEnter)
+	waitUntil(t, 2*time.Second, func() bool {
+		a.State.AgentMu.Lock()
+		defer a.State.AgentMu.Unlock()
+		return th.Status == "done" && len(th.Messages) >= 24
+	})
+	for range 24 {
+		a.State.AgentMu.Lock()
+		tt.Advance(25 * time.Millisecond)
+		a.State.AgentMu.Unlock()
+	}
+	if _, ok := tt.Find("回到底部"); ok {
+		t.Fatalf("expected Enter submit to snap straight to bottom without showing Scroll to Bottom button")
+	}
+	compRectEnter, _ := tt.Find("Agent 输入框")
+	tailRectEnter, ok := tt.Find("TAIL_SENTINEL_TURN_2")
+	if !ok || tailRectEnter.Y < 80 || tailRectEnter.Y+tailRectEnter.H > compRectEnter.Y+8 {
+		t.Fatalf("expected Enter submit newest reply tail visible above composer (rect=%+v, composerY=%.1f)", tailRectEnter, compRectEnter.Y)
+	}
+
+	// 5. Gentle upward scroll immediately disengages sticky-bottom (never fights user wheel/trackpad)
+	tt.Move(720, 320)
+	tt.Scroll(720, 320, 0, -160)
+	tt.Frame()
+	if _, ok := tt.Find("回到底部"); !ok {
+		t.Fatalf("expected gentle upward scroll to immediately disengage auto-follow and show Scroll to Bottom button")
+	}
+}
+
+func TestUserMessageRightAlignedAndOperationsCollapsedByDefault(t *testing.T) {
+	a := New()
+	a.State.SetLocale("zh-CN")
+	a.State.SetIDEHidden(true)
+
+	projDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(projDir, "calc.go"), []byte("package main\n"), 0o644)
+	if err := a.State.OpenLocalProject(projDir); err != nil {
+		t.Fatal(err)
+	}
+
+	th := &state.Thread{
+		ID:        "th-right-collapse-test",
+		Project:   a.State.ProjectID,
+		Title:     "右对齐与操作折叠测试",
+		Status:    "done",
+		Provider:  a.State.ActiveProv,
+		Model:     a.State.ActiveModel,
+		Workspace: a.State.Win.Workspace,
+		Messages: []state.ThreadMessage{
+			{
+				ID:   "m_u_right",
+				Role: "user",
+				Text: "可以直接操控电脑么？",
+				Contexts: []agent.ContextRef{
+					{Kind: "file", Label: "calc.go", Ref: filepath.Join(projDir, "calc.go")},
+				},
+			},
+			{
+				ID:       "m_a_collapse",
+				Role:     "agent",
+				Provider: a.State.ActiveProv,
+				Model:    a.State.ActiveModel,
+				Blocks: []state.MessageBlock{
+					{Kind: "explore", Title: "read_file", Completed: true, Items: []string{"internal/computeruse/controller.go"}},
+					{Kind: "cmd", Title: "ls -la internal/computeruse", Completed: true, Result: "完成", ResultOK: true, DurationSec: 0.2},
+					{Kind: "explore", Title: "read_file", Completed: true, Items: []string{"internal/computeruse/helper_darwin.go"}},
+					{Kind: "cmd", Title: "otool -l ./omni", Completed: true, Result: "完成", ResultOK: true, DurationSec: 0.7},
+					{Kind: "edit", Path: "calc.go", Added: 2, Removed: 1, Completed: true},
+					{Kind: "text", Completed: true, Text: "1. 可以直接操控电脑吗？\n\nOmni 项目本身内置了原生的 Computer Use 模块。"},
+				},
+			},
+		},
+	}
+	a.State.Threads = []*state.Thread{th}
+	a.State.ThreadID = th.ID
+	a.State.View = "thread"
+	a.State.Toasts = nil
+
+	tt := ui.NewTester(a.View, 1440, 900)
+	tt.Frame()
+	tt.Frame()
+	maybeSavePNG(tt, "omni-user-right-ops-collapsed.png")
+
+	// 1. User message card & context chip are right-aligned relative to the left-aligned agent reply
+	userRect, ok := tt.Find("可以直接操控电脑么？")
+	if !ok {
+		t.Fatal("expected user prompt text rendered")
+	}
+	chipRect, ok := tt.Find("calc.go")
+	if !ok {
+		t.Fatal("expected user context chip rendered")
+	}
+	agentRect, ok := tt.Find("Omni 项目本身内置了原生的 Computer Use 模块。")
+	if !ok {
+		t.Fatalf("expected agent reply text rendered, texts=%v", tt.Texts())
+	}
+	if userRect.X <= agentRect.X+200 {
+		t.Fatalf("expected user message right-aligned well to the right of agent reply (user=%+v, agent=%+v)", userRect, agentRect)
+	}
+	if chipRect.X <= agentRect.X+200 {
+		t.Fatalf("expected user context chip right-aligned (chip=%+v, agent=%+v)", chipRect, agentRect)
+	}
+
+	// 2. Consecutive operation steps are COLLAPSED by default into one clean summary disclosure row
+	summaryLabel := "已执行 5 项操作 · 查看 2 项、运行 2 条命令、修改 calc.go"
+	if _, ok := tt.Find(summaryLabel); !ok {
+		t.Fatalf("expected collapsed operations summary %q, texts=%v", summaryLabel, tt.Texts())
+	}
+	if tt.HasText("otool -l ./omni") || tt.HasText("ls -la internal/computeruse") {
+		t.Fatalf("expected individual operation commands hidden while collapsed by default, texts=%v", tt.Texts())
+	}
+
+	// 3. Clicking the summary row expands all individual steps on the timeline rail
+	if err := tt.Click(summaryLabel); err != nil {
+		t.Fatalf("click collapsed operations summary failed: %v", err)
+	}
+	tt.Frame()
+	maybeSavePNG(tt, "omni-user-right-ops-expanded.png")
+	if !tt.HasText("otool -l ./omni") || !tt.HasText("ls -la internal/computeruse") || !tt.HasText("read_file") {
+		t.Fatalf("expected individual operation steps visible after expanding, texts=%v", tt.Texts())
+	}
+
+	// 4. Clicking the summary row again collapses the operations back
+	if err := tt.Click(summaryLabel); err != nil {
+		t.Fatalf("click expanded operations summary to collapse failed: %v", err)
+	}
+	tt.Frame()
+	if tt.HasText("otool -l ./omni") {
+		t.Fatalf("expected individual operation steps hidden again after re-collapsing, texts=%v", tt.Texts())
 	}
 }

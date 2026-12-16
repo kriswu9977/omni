@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"omni/internal/i18n"
@@ -1741,11 +1740,7 @@ func buildExecCommand(ctx context.Context, argv []string, workDir string, env []
 	mergedPath := strings.Join(dirs, string(os.PathListSeparator))
 	var cmd *exec.Cmd
 	if len(argv) >= 3 && (argv[0] == "sh" || argv[0] == "/bin/sh") && argv[1] == "-c" {
-		prefix := fmt.Sprintf("export PATH=%q:\"$PATH\"; ", mergedPath)
-		if javaHome != "" {
-			prefix = fmt.Sprintf("export JAVA_HOME=%q; %s", javaHome, prefix)
-		}
-		cmd = exec.CommandContext(ctx, "/bin/zsh", "-lc", prefix+argv[2])
+		cmd = buildShellExecCommand(ctx, mergedPath, javaHome, argv[2])
 	} else {
 		bin := argv[0]
 		if !filepath.IsAbs(bin) && !strings.HasPrefix(bin, "./") && !strings.HasPrefix(bin, "../") {
@@ -1759,15 +1754,10 @@ func buildExecCommand(ctx context.Context, argv []string, workDir string, env []
 		cmd.Dir = workDir
 	}
 	cmd.Env = env
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureProcessGroup(cmd)
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-			time.AfterFunc(250*time.Millisecond, func() {
-				if cmd.Process != nil {
-					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				}
-			})
+			terminateProcessTree(cmd.Process.Pid)
 		}
 		return nil
 	}

@@ -6,8 +6,10 @@
 
 # Go build & test artifacts
 /omni
+/dist/
 *.exe
 *.exe~
+*.exe.zip
 *.dll
 *.so
 *.dylib

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
-	"strings"
 
 	"github.com/egoist/mygo/ui"
 
@@ -12,7 +11,6 @@ import (
 	"omni/internal/runcfg"
 	"omni/internal/state"
 	"omni/internal/view/dock"
-	"omni/internal/view/icons"
 	"omni/internal/view/theme"
 	"omni/internal/view/widgets"
 	"omni/internal/workspace"
@@ -28,164 +26,6 @@ func TitleBar(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Compu
 		Padding(0, rightPad, 0, leftPad).Gap(4).
 		Background(p.BgSide).BorderWidth(0, 0, 1, 0).BorderColor(p.Line).
 		AlignItems(ui.Center).Shrink(0).DragWindow().Children(func() {
-		// Omni Brand SVG (18x18)
-		ui.Box(c).Size(24, 24).Center().Shrink(0).Children(func() {
-			ui.Icon(c, icons.OmniLogo).Size(18, 18).TextColor(p.Accent)
-		})
-
-		proj := s.ActiveProject()
-		ws := s.ActiveWorkspace()
-
-		// #projectWidget (Project + Workspace selector, or Open Project button when empty)
-		if proj != nil {
-			pw := ui.ButtonBase(c).Height(28).MaxWidth(240).Padding(0, 8).Radius(7).
-				AlignItems(ui.Center).Gap(6).Shrink(1).Cursor(ui.CursorPointer).Label(i18n.L("切换项目与工作区", "Switch Project & Workspace"))
-			if pw.Hovered() {
-				pw.Background(p.BgHover)
-			}
-			pw.Children(func() {
-				widgets.ProjTile(c, proj.Abbr, proj.Color, 18)
-				ui.Text(c, proj.Name).FontSize(13).FontWeight(600).TextColor(p.Tx).SingleLine().Ellipsis("…")
-				if ws != nil && ws.Kind != workspace.KindLocal {
-					wsIcon := "git-fork"
-					if ws.Kind == workspace.KindCloud {
-						wsIcon = "cloud"
-					}
-					ui.Row(c).Height(18).Padding(0, 5).Radius(4).Background(p.AccentSoft).
-						AlignItems(ui.Center).Gap(3).Shrink(1).Children(func() {
-						widgets.Icon(c, wsIcon, 11, p.Accent)
-						ui.Text(c, ws.Name).FontSize(11).TextColor(p.Accent).SingleLine().Ellipsis("…")
-					})
-				}
-				if s.Win.Locked {
-					widgets.Icon(c, "lock", 12, p.Yellow)
-				}
-				widgets.Icon(c, "chevron-down", 13, p.Tx3)
-			})
-			if pw.Clicked() {
-				s.Modal = state.ModalProjectMenu
-			}
-		} else {
-			op := ui.ButtonBase(c).Height(28).Padding(0, 8).Radius(7).
-				AlignItems(ui.Center).Gap(6).Shrink(0).Cursor(ui.CursorPointer).Label(i18n.L("打开项目", "Open Project"))
-			if op.Hovered() {
-				op.Background(p.BgHover)
-			}
-			op.Children(func() {
-				widgets.Icon(c, "folder-open", 14, p.Accent)
-				ui.Text(c, i18n.L("打开项目", "Projects")).FontSize(12.5).FontWeight(500).TextColor(p.Tx).SingleLine()
-				widgets.Icon(c, "chevron-down", 13, p.Tx3)
-			})
-			if op.Clicked() {
-				s.ProjectMenuQuery = ""
-				s.Modal = state.ModalProjectMenu
-			}
-		}
-
-		// #branchWidget + IDEA New UI VCS Quick Toolbar (Update ⌘T / Commit ⌘K / Push ⌘⇧K)
-		branch := ""
-		var curAhead, curBehind int
-		for _, b := range s.GitLocal {
-			if b.Current {
-				branch = b.Name
-				curAhead = b.Ahead
-				curBehind = b.Behind
-				break
-			}
-		}
-		if branch == "" {
-			if ws != nil && ws.Branch != "" {
-				branch = ws.Branch
-			} else if proj != nil && proj.Branch != "" {
-				branch = proj.Branch
-			}
-		}
-		hasGit := branch != "" || len(s.GitLocal) > 0 || len(s.GitCommits) > 0 || (proj != nil && len(proj.GitRepos) > 0)
-		if proj != nil || hasGit {
-			if hasGit {
-				if branch == "" {
-					branch = "HEAD"
-				}
-				multiRepo := proj != nil && len(proj.GitRepos) > 1
-				var activeRepo *state.GitRepoInfo
-				if multiRepo {
-					for i := range proj.GitRepos {
-						if proj.GitRepos[i].RelPath == s.ActiveGitRepo {
-							activeRepo = &proj.GitRepos[i]
-							break
-						}
-					}
-					if activeRepo == nil {
-						activeRepo = &proj.GitRepos[0]
-					}
-				}
-				bw := ui.ButtonBase(c).Height(28).MaxWidth(240).Padding(0, 8).Radius(7).
-					AlignItems(ui.Center).Gap(5).Shrink(1).Cursor(ui.CursorPointer).Label(i18n.L("Git 分支", "Git Branches"))
-				if bw.Hovered() {
-					bw.Background(p.BgHover)
-				}
-				bw.Children(func() {
-					if multiRepo && activeRepo != nil {
-						ui.Box(c).Size(8, 8).Radius(2).Background(ui.Hex(activeRepo.Color)).Shrink(0)
-						ui.Text(c, activeRepo.Name+":"+activeRepo.Branch).FontSize(12).TextColor(p.Tx).SingleLine().Ellipsis("…")
-						widgets.Tag(c, p, fmt.Sprintf("+%d", len(proj.GitRepos)-1), p.Accent, p.AccentLine, p.AccentSoft)
-					} else {
-						widgets.Icon(c, "git-branch", 14, p.Tx2)
-						ui.Text(c, branch).FontSize(12.5).TextColor(p.Tx).SingleLine().Ellipsis("…")
-						if curBehind > 0 {
-							ui.Text(c, fmt.Sprintf("↓%d", curBehind)).Font("monospace").FontSize(10.5).TextColor(p.Accent).SingleLine()
-						}
-						if curAhead > 0 {
-							ui.Text(c, fmt.Sprintf("↑%d", curAhead)).Font("monospace").FontSize(10.5).TextColor(p.Green).SingleLine()
-						}
-					}
-					widgets.Icon(c, "chevron-down", 13, p.Tx3)
-				})
-				if multiRepo {
-					var tipParts []string
-					for _, rp := range proj.GitRepos {
-						tipParts = append(tipParts, rp.Name+" ("+rp.Branch+")")
-					}
-					widgets.AttachTooltip(c, p, bw, i18n.L("多仓库 Git：", "Multi-Repo Git: ")+strings.Join(tipParts, " · "))
-				}
-				if bw.Clicked() {
-					s.BranchSubTarget = ""
-					s.Modal = state.ModalBranchPopup
-				}
-
-				// IDEA Main Toolbar VCS Quick Actions: Update Project (⌘T), Commit (⌘K), Push (⌘⇧K)
-				if !comp.CompactSearch {
-					if widgets.IconBtn(c, p, "arrow-down-to-line", i18n.L("更新项目 (⌘T)", "Update Project (⌘T)"), 26, p.Tx2, s.Modal == state.ModalGitUpdate).Clicked() {
-						s.GitUpdateRebase = fmt.Sprint(s.Settings.Get("git.update")) == "rebase"
-						s.Modal = state.ModalGitUpdate
-					}
-					if s.Layout.IsToolEnabled(dock.ToolChanges) {
-						if widgets.IconBtn(c, p, "git-commit-horizontal", i18n.L("提交 (⌘K)", "Commit (⌘K)"), 26, p.Tx2, false).Clicked() {
-							s.ActivateTool(dock.ToolChanges, false)
-						}
-					}
-					if widgets.IconBtn(c, p, "arrow-up-from-line", i18n.L("推送 (⌘⇧K)", "Push (⌘⇧K)"), 26, p.Tx2, s.Modal == state.ModalGitPush).Clicked() {
-						s.OpenGitPushDialog()
-					}
-				}
-			} else {
-				// Non-Git project: IDEA "Enable Version Control" widget
-				vb := ui.ButtonBase(c).Height(28).Padding(0, 8).Radius(7).
-					AlignItems(ui.Center).Gap(5).Shrink(0).Cursor(ui.CursorPointer).Label(i18n.L("启用 Git", "Enable Git"))
-				if vb.Hovered() {
-					vb.Background(p.BgHover)
-				}
-				vb.Children(func() {
-					widgets.Icon(c, "git-branch", 13.5, p.Tx3)
-					ui.Text(c, i18n.L("启用 Git…", "Enable Git…")).FontSize(12).TextColor(p.Tx2).SingleLine()
-				})
-				if vb.Clicked() {
-					s.BranchSubTarget = ""
-					s.Modal = state.ModalBranchPopup
-				}
-			}
-		}
-
 		ui.Spacer(c)
 
 		// .tb-search (Search Everywhere ⇧⇧)
@@ -828,27 +668,68 @@ func StatusBar(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Comp
 			widgets.AttachTooltip(c, p, b, label)
 		}
 
-		// 1. Breadcrumb (shrinks first; kept visible as File Viewer shortcut even when heavy IDE is disabled)
+		// 1. Project & Workspace Switcher + Active File Breadcrumb
 		if proj != nil {
+			pb := ui.ButtonBase(c).Height(21).MaxWidth(220).Padding(0, 6).Radius(5).
+				AlignItems(ui.Center).Gap(5).Shrink(1).MinWidth(56).Cursor(ui.CursorPointer).Label(i18n.L("切换项目与工作区", "Switch Project & Workspace"))
+			if pb.Hovered() {
+				pb.Background(p.BgHover)
+			}
+			pb.Children(func() {
+				widgets.ProjTile(c, proj.Abbr, proj.Color, 14)
+				ui.Text(c, proj.Name).FontSize(11.5).FontWeight(500).TextColor(p.Tx2).SingleLine().Ellipsis("…")
+				if ws != nil && ws.Kind == workspace.KindWorktree {
+					ui.Row(c).Height(15).Padding(0, 4).Radius(3).Background(p.AccentSoft).
+						AlignItems(ui.Center).Gap(2).Shrink(1).Children(func() {
+						widgets.Icon(c, "git-fork", 9.5, p.Accent)
+						ui.Text(c, ws.Name).FontSize(10).TextColor(p.Accent).SingleLine().Ellipsis("…")
+					})
+				}
+				if s.Win.Locked {
+					widgets.Icon(c, "lock", 11, p.Yellow)
+				}
+				widgets.Icon(c, "chevron-down", 11, p.Tx3)
+			})
+			if pb.Clicked() {
+				s.PopupAnchorX, s.PopupAnchorY, s.PopupAnchored = s.PointerX, s.PointerY, s.PointerValid
+				s.ProjectMenuQuery = ""
+				s.Modal = state.ModalProjectMenu
+			}
+			widgets.AttachTooltip(c, p, pb, i18n.L("切换项目与工作区", "Switch Project & Workspace"))
+
 			activeFile := ""
 			if ws != nil && ws.IDE != nil {
 				activeFile = ws.IDE.ActiveFile
 			}
-			crumb := ui.ButtonBase(c).Height(21).Padding(0, 6).Radius(5).
-				AlignItems(ui.Center).Gap(5).Shrink(1).MinWidth(60).Cursor(ui.CursorPointer).Label("当前文件路径")
-			if crumb.Hovered() {
-				crumb.Background(p.BgHover)
-			}
-			crumb.Children(func() {
-				widgets.ProjTile(c, proj.Abbr, proj.Color, 14)
-				label := proj.Name
-				if activeFile != "" {
-					label += " › " + filepath.Base(activeFile)
+			if activeFile != "" {
+				crumb := ui.ButtonBase(c).Height(21).Padding(0, 5).Radius(5).
+					AlignItems(ui.Center).Gap(4).Shrink(1).MinWidth(48).Cursor(ui.CursorPointer).Label("当前文件路径")
+				if crumb.Hovered() {
+					crumb.Background(p.BgHover)
 				}
-				ui.Text(c, label).FontSize(11.5).TextColor(p.Tx2).SingleLine().Ellipsis("…")
+				crumb.Children(func() {
+					ui.Text(c, "› "+filepath.Base(activeFile)).FontSize(11.5).TextColor(p.Tx3).SingleLine().Ellipsis("…")
+				})
+				if crumb.Clicked() {
+					s.ActivateTool(dock.ToolEditor, false)
+				}
+				widgets.AttachTooltip(c, p, crumb, activeFile)
+			}
+		} else {
+			op := ui.ButtonBase(c).Height(21).Padding(0, 6).Radius(5).
+				AlignItems(ui.Center).Gap(5).Shrink(0).Cursor(ui.CursorPointer).Label(i18n.L("打开项目", "Open Project"))
+			if op.Hovered() {
+				op.Background(p.BgHover)
+			}
+			op.Children(func() {
+				widgets.Icon(c, "folder-open", 12.5, p.Accent)
+				ui.Text(c, i18n.L("打开项目", "Projects")).FontSize(11.5).FontWeight(500).TextColor(p.Tx2).SingleLine()
+				widgets.Icon(c, "chevron-down", 11, p.Tx3)
 			})
-			if crumb.Clicked() {
-				s.ActivateTool(dock.ToolEditor, false)
+			if op.Clicked() {
+				s.PopupAnchorX, s.PopupAnchorY, s.PopupAnchored = s.PointerX, s.PointerY, s.PointerValid
+				s.ProjectMenuQuery = ""
+				s.Modal = state.ModalProjectMenu
 			}
 		}
 
@@ -996,13 +877,14 @@ func StatusBar(c *ui.Context, p theme.Palette, s *state.AppState, comp dock.Comp
 		}
 
 		// 10. Git Branch
-		if ws != nil && ws.Branch != "" {
+		if hasGit, branch, _, _ := s.ActiveGitState(); hasGit && branch != "" {
 			sbBtn(i18n.L("状态栏分支", "Git Branch"), p.Tx2, func() {
+				s.PopupAnchorX, s.PopupAnchorY, s.PopupAnchored = s.PointerX, s.PointerY, s.PointerValid
 				s.BranchSubTarget = ""
 				s.Modal = state.ModalBranchPopup
 			}, func() {
 				widgets.Icon(c, "git-branch", 12.5, p.Tx3)
-				ui.Text(c, ws.Branch).FontSize(11.5).TextColor(p.Tx2).SingleLine().Ellipsis("…")
+				ui.Text(c, branch).FontSize(11.5).TextColor(p.Tx2).SingleLine().Ellipsis("…")
 			})
 		}
 

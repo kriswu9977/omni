@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -31,16 +32,23 @@ func main() {
 		}
 	}
 
+	closeLog := initStartupDiagnostics()
+	defer closeLog()
+	defer recoverMainPanic()
+
 	omniApp := app.New()
 	omniApp.LoadPersistedLayout()
 
 	mygo.App.OnReady(func() {
-		_ = mygo.App.Dock.SetIcon(icons.AppIconPNG)
+		defer recoverMainPanic()
+		if runtime.GOOS == "darwin" {
+			_ = mygo.App.Dock.SetIcon(icons.AppIconPNG)
+		}
 		mygo.Theme.SetSource(mygo.ThemeDark)
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:                "Omni",
-			Width:                1440,
-			Height:               900,
+			Width:                1320,
+			Height:               840,
 			MinWidth:             1000,
 			MinHeight:            545,
 			TitleBarStyle:        mygo.TitleBarHiddenInset,
@@ -113,6 +121,7 @@ func main() {
 	})
 
 	if err := mygo.App.Run(); err != nil {
-		log.Fatal(err)
+		reportFatalError("Omni 启动失败", err.Error())
+		os.Exit(1)
 	}
 }

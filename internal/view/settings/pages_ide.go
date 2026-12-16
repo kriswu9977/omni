@@ -952,8 +952,6 @@ func renderAdvancedPage(c *ui.Context, p theme.Palette, s *state.AppState) {
 	})
 
 	setCard(c, p, i18n.L("实验性功能", "Experimental"), "", nil, func() {
-		setBoolRow(c, p, s, "advanced.multiAgentWorkflow", i18n.L("多 Agent 协作（工作流画布中的并行节点）", "Multi-Agent parallel workflow nodes"), "", false, false)
-		setBoolRow(c, p, s, "advanced.cloudEnv", i18n.L("云端运行环境", "Cloud workspaces"),
-			i18n.L("在云端 Worktree 中运行线程，关闭电脑后继续", "Run threads in cloud Worktrees even while offline"), false, true)
+		setBoolRow(c, p, s, "advanced.multiAgentWorkflow", i18n.L("多 Agent 协作（工作流画布中的并行节点）", "Multi-Agent parallel workflow nodes"), "", false, true)
 	})
 }

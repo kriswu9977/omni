@@ -12,6 +12,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -1684,11 +1685,11 @@ func (s *AppState) ExecTerminalCommand(sess *TermSession, raw string) {
 		mergedPath := strings.Join(cliSearchDirs(), string(os.PathListSeparator))
 		shellCmd := cmd
 		// Format bare `ls` in classic multi-column macOS terminal layout when stdout is piped
-		if shellCmd == "ls" {
+		if runtime.GOOS != "windows" && shellCmd == "ls" {
 			shellCmd = "COLUMNS=80 ls -C"
 		}
-		script := fmt.Sprintf("export PATH=%q:\"$PATH\"; %s", mergedPath, shellCmd)
-		c := exec.CommandContext(ctx, "/bin/zsh", "-lc", script)
+		c := buildShellExecCommand(ctx, mergedPath, "", shellCmd)
+		configureProcessGroup(c)
 		if fi, err := os.Stat(runDir); err == nil && fi.IsDir() {
 			c.Dir = runDir
 		}

@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"omni/internal/policy"
@@ -92,10 +91,7 @@ func (s *cliSession) Interrupt() error {
 	pid := s.procPid
 	s.mu.Unlock()
 	if pid > 0 {
-		_ = syscall.Kill(-pid, syscall.SIGTERM)
-		time.AfterFunc(250*time.Millisecond, func() {
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
-		})
+		terminateProcessTree(pid)
 	}
 	if cancel != nil {
 		cancel()
@@ -322,7 +318,7 @@ func (s *cliSession) runCLIOnce(tctx context.Context, turnID, prompt, resumeID s
 	if s.opts.Workdir != "" {
 		cmd.Dir = s.opts.Workdir
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureProcessGroup(cmd)
 
 	// Build clean environment with user login-shell PATH + binary dir
 	binDir := filepath.Dir(s.binPath)

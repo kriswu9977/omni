@@ -869,10 +869,12 @@ func newAutomationModal(c *ui.Context, p theme.Palette, s *state.AppState) {
 						ui.Row(c).FillWidth().Gap(12).Wrap().AlignItems(ui.End).Children(func() {
 							ui.Column(c).Gap(4).Children(func() {
 								ui.Text(c, i18n.L("运行环境", "Environment")).FontSize(11.5).TextColor(p.Tx3)
+								if s.NewAutoEnv == "云端" || s.NewAutoEnv == "Cloud" {
+									s.NewAutoEnv = "本地"
+								}
 								s.NewAutoEnv = widgets.Segmented(c, p, s.NewAutoEnv, 25, []widgets.SegItem{
 									{ID: "Worktree", Icon: "git-fork", Label: "Worktree"},
 									{ID: "本地", Icon: "laptop", Label: i18n.L("本地", "Local")},
-									{ID: "云端", Icon: "cloud", Label: i18n.L("云端", "Cloud")},
 								}, false)
 							})
 							ui.Column(c).Gap(4).Children(func() {
