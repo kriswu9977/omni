@@ -7,5 +7,14 @@
   "icon": "internal/view/icons/appicon.png",
   "urlSchemes": [
     "omni"
-  ]
+  ],
+  "linux": {
+    "webview": false,
+    "command": "omni",
+    "comment": "Agent-first Native Desktop IDE",
+    "categories": [
+      "Development",
+      "IDE"
+    ]
+  }
 }

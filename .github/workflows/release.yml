@@ -1,0 +1,298 @@
+name: Release Multi-Platform (macOS / Windows / Linux)
+
+on:
+  push:
+    branches:
+      - 'release/**'
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. v0.2.0). Leave empty to infer from branch/tag/mygo.json.'
+        required: false
+        default: ''
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CGO_ENABLED: "0"
+  GOTOOLCHAIN: auto
+  GITEE_OWNER: krisewu9977
+  GITEE_REPO: omni
+
+jobs:
+  prepare:
+    name: Resolve Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve Version & Tag
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_VER="$(jq -r '.version // "0.1.0"' mygo.json)"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          RAW="${{ github.event.inputs.version }}"
+
+          if [ -z "$RAW" ]; then
+            if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+              RAW="${GITHUB_REF#refs/tags/}"
+            elif [[ "${GITHUB_REF}" == refs/heads/release/* ]]; then
+              RAW="${GITHUB_REF#refs/heads/release/}"
+              RAW="${RAW//\//-}"
+            else
+              RAW="v${BASE_VER}"
+            fi
+          fi
+
+          # Normalize into semver version (no leading v) and git tag (leading v)
+          if [[ "$RAW" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.+-]+)?$ ]]; then
+            VER="${RAW#v}"
+            TAG="v${VER}"
+          else
+            VER="${BASE_VER}-${RAW}.${SHORT_SHA}"
+            TAG="v${VER}"
+          fi
+
+          PRERELEASE="false"
+          if [[ "$VER" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          echo "Resolved release: version=${VER} tag=${TAG} prerelease=${PRERELEASE}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+  build-macos:
+    name: Build macOS (Apple Silicon & Intel)
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Sync Release Version into mygo.json
+        run: |
+          VER="${{ needs.prepare.outputs.version }}"
+          jq --arg v "$VER" '.version = $v' mygo.json > mygo.json.tmp && mv mygo.json.tmp mygo.json
+
+      - name: Build macOS Packages (.dmg & .app)
+        run: |
+          set -euo pipefail
+          VER="${{ needs.prepare.outputs.version }}"
+          go run github.com/egoist/mygo/cmd/mygo build -platform darwin/arm64,darwin/amd64
+          mkdir -p release-assets
+          cp dist/darwin-arm64/*.dmg release-assets/
+          cp dist/darwin-amd64/*.dmg release-assets/
+          (cd dist/darwin-arm64 && ditto -c -k --sequesterRsrc --keepParent Omni.app "../../release-assets/Omni-${VER}-macos-arm64.zip")
+          (cd dist/darwin-amd64 && ditto -c -k --sequesterRsrc --keepParent Omni.app "../../release-assets/Omni-${VER}-macos-intel.zip")
+          ls -lh release-assets/
+
+      - name: Upload macOS Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: release-assets/*
+
+  build-windows:
+    name: Build Windows (x64 & ARM64)
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Sync Release Version into mygo.json
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.prepare.outputs.version }}"
+          $cfg = Get-Content mygo.json -Raw | ConvertFrom-Json
+          $cfg.version = $ver
+          $cfg | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 mygo.json
+
+      - name: Build Windows Packages (.exe, .zip & NSIS Installer)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ needs.prepare.outputs.version }}"
+          go run github.com/egoist/mygo/cmd/mygo build -platform windows/amd64,windows/arm64
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+
+          Compress-Archive -Path "dist\windows-amd64\Omni.exe" -DestinationPath "release-assets\Omni-$ver-windows-x64.zip" -Force
+          Compress-Archive -Path "dist\windows-arm64\Omni.exe" -DestinationPath "release-assets\Omni-$ver-windows-arm64.zip" -Force
+
+          Get-ChildItem -Path "dist\windows-amd64","dist\windows-arm64" -Filter "*-setup-*.exe" -ErrorAction SilentlyContinue |
+            ForEach-Object { Copy-Item $_.FullName -Destination "release-assets\" -Force }
+
+          Get-ChildItem release-assets | Format-Table Name, Length
+
+      - name: Upload Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release-assets/*
+
+  build-linux:
+    name: Build Linux (x64 & ARM64)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Sync Release Version into mygo.json
+        run: |
+          VER="${{ needs.prepare.outputs.version }}"
+          jq --arg v "$VER" '.version = $v' mygo.json > mygo.json.tmp && mv mygo.json.tmp mygo.json
+
+      - name: Build Linux Packages (.deb & .tar.gz)
+        run: |
+          set -euo pipefail
+          go run github.com/egoist/mygo/cmd/mygo build -platform linux/amd64,linux/arm64
+          mkdir -p release-assets
+          cp dist/linux-amd64/*.deb dist/linux-amd64/*.tar.gz release-assets/
+          cp dist/linux-arm64/*.deb dist/linux-arm64/*.tar.gz release-assets/
+          ls -lh release-assets/
+
+      - name: Upload Linux Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: release-assets/*
+
+  publish:
+    name: Publish GitHub & Gitee Releases
+    needs: [prepare, build-macos, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download All Platform Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded-assets
+
+      - name: Collect Release Assets & Generate Checksums
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          find downloaded-assets -type f -exec cp {} release-assets/ \;
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+          ls -lh release-assets/
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Generate Release Notes
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          cat > release-notes.md <<EOF
+          ## Omni ${TAG} 多平台构建发布
+
+          ### 下载说明
+          - **macOS (Apple Silicon M1/M2/M3/M4)**：\`omni-*-arm64.dmg\` 或 \`Omni-*-macos-arm64.zip\`
+          - **macOS (Intel x86_64)**：\`omni-*-amd64.dmg\` 或 \`Omni-*-macos-intel.zip\`
+          - **Windows (64位 x64)**：\`omni-setup-*-amd64.exe\`（安装版）或 \`Omni-*-windows-x64.zip\`（免安装绿色版）
+          - **Windows (ARM64)**：\`Omni-*-windows-arm64.zip\`
+          - **Linux (x64 / ARM64)**：\`.deb\`（Ubuntu/Debian）或 \`.tar.gz\`
+
+          > **macOS 首次打开提示**：未做商业 Apple 公证的开源构建若提示“无法验证开发者”，可执行 \`xattr -cr /Applications/Omni.app\` 后打开。
+          > **Windows 首次打开提示**：若弹出 SmartScreen 蓝色提示，点击「更多信息」→「仍要运行」即可。
+          EOF
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --notes-file release-notes.md
+          else
+            EXTRA_FLAGS=""
+            if [ "$PRERELEASE" = "true" ]; then
+              EXTRA_FLAGS="--prerelease"
+            fi
+            gh release create "$TAG" release-assets/* \
+              --title "Omni ${TAG}" \
+              --notes-file release-notes.md \
+              --target "${GITHUB_SHA}" \
+              ${EXTRA_FLAGS}
+          fi
+
+      - name: Sync Release & Attachments to Gitee
+        if: ${{ secrets.GITEE_TOKEN != '' }}
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          TARGET_REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          API="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}"
+          BODY="$(cat release-notes.md)"
+
+          # 1. Find existing Gitee release by tag or create a new one
+          RELEASE_ID="$(curl -fsSL "${API}/releases/tags/${TAG}?access_token=${GITEE_TOKEN}" 2>/dev/null | jq -r '.id // empty' || true)"
+          if [ -z "$RELEASE_ID" ]; then
+            RESP="$(curl -fsSL -X POST "${API}/releases" \
+              -H "Content-Type: application/json" \
+              -d "$(jq -n \
+                --arg token "$GITEE_TOKEN" \
+                --arg tag "$TAG" \
+                --arg name "Omni ${TAG}" \
+                --arg body "$BODY" \
+                --arg target "$TARGET_REF" \
+                --argjson pre "$PRERELEASE" \
+                '{access_token:$token, tag_name:$tag, name:$name, body:$body, target_commitish:$target, prerelease:$pre}')")"
+            RELEASE_ID="$(echo "$RESP" | jq -r '.id')"
+          fi
+          echo "Gitee Release ID: ${RELEASE_ID}"
+
+          # 2. Fetch existing attachments so re-runs overwrite cleanly
+          EXISTING_JSON="$(curl -fsSL "${API}/releases/${RELEASE_ID}/attach_files?access_token=${GITEE_TOKEN}" || echo "[]")"
+
+          for f in release-assets/*; do
+            FNAME="$(basename "$f")"
+            OLD_ID="$(echo "$EXISTING_JSON" | jq -r --arg n "$FNAME" '.[] | select(.name == $n) | .id' | head -n 1 || true)"
+            if [ -n "$OLD_ID" ]; then
+              curl -fsSL -X DELETE "${API}/releases/${RELEASE_ID}/attach_files/${OLD_ID}?access_token=${GITEE_TOKEN}" >/dev/null || true
+            fi
+            echo "Uploading ${FNAME} to Gitee Release #${RELEASE_ID}..."
+            curl -fsSL -X POST "${API}/releases/${RELEASE_ID}/attach_files" \
+              -F "access_token=${GITEE_TOKEN}" \
+              -F "file=@${f}" >/dev/null
+          done
+          echo "All artifacts uploaded to https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/releases/tag/${TAG}"
