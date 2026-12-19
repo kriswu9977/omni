@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"omni/internal/computeruse"
+	"omni/internal/media"
+	"omni/internal/policy"
 )
 
 // ToolSpec describes one of the Omni IDE & Computer Use MCP tools exposed to CLI Agents (§6.3).
@@ -104,6 +106,22 @@ func OmniTools() []ToolSpec {
 			Description: "列出当前运行中的桌面应用，或按名称/Bundle ID 启动并激活应用",
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"action": map[string]any{"type": "string", "enum": []string{"list", "open"}}, "name": map[string]any{"type": "string"}}},
 		},
+		// Short-drama media & e-commerce compliance MCP tools
+		{
+			Name:        "ffmpeg_probe",
+			Description: "探测音视频文件的时长、分辨率、编码器与音轨元数据（基于 ffprobe）",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}, "required": []string{"path"}},
+		},
+		{
+			Name:        "ffmpeg_extract_frames",
+			Description: "按帧率抽帧为 PNG 序列，便于多模态质检审片与人物一致性比对",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}, "out_dir": map[string]any{"type": "string"}, "fps": map[string]any{"type": "number"}, "max_frames": map[string]any{"type": "integer"}}, "required": []string{"path", "out_dir"}},
+		},
+		{
+			Name:        "check_ad_compliance",
+			Description: "按中国广告法及电商/短视频平台规则检测文案中的违禁词与极限词",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"text": map[string]any{"type": "string"}}, "required": []string{"text"}},
+		},
 	}
 }
 
@@ -179,6 +197,47 @@ func handleToolCall(ctx context.Context, ctrl *computeruse.Controller, rawParams
 	}
 	if strings.HasPrefix(p.Name, "computer_") {
 		return handleComputerUseTool(ctx, ctrl, p.Name, p.Arguments)
+	}
+	switch p.Name {
+	case "ffmpeg_probe":
+		var args struct {
+			Path string `json:"path"`
+		}
+		if err := json.Unmarshal(p.Arguments, &args); err != nil || strings.TrimSpace(args.Path) == "" {
+			return mcpTextResult("ffmpeg_probe: path is required", true)
+		}
+		info, err := media.FFmpegProbe(ctx, args.Path)
+		if err != nil {
+			return mcpTextResult("ffmpeg_probe failed: "+err.Error(), true)
+		}
+		b, _ := json.Marshal(info)
+		return mcpTextResult(string(b), false)
+	case "ffmpeg_extract_frames":
+		var args struct {
+			Path      string  `json:"path"`
+			OutDir    string  `json:"out_dir"`
+			FPS       float64 `json:"fps"`
+			MaxFrames int     `json:"max_frames"`
+		}
+		if err := json.Unmarshal(p.Arguments, &args); err != nil || strings.TrimSpace(args.Path) == "" || strings.TrimSpace(args.OutDir) == "" {
+			return mcpTextResult("ffmpeg_extract_frames: path and out_dir are required", true)
+		}
+		frames, err := media.FFmpegExtractFrames(ctx, args.Path, args.OutDir, args.FPS, args.MaxFrames)
+		if err != nil {
+			return mcpTextResult("ffmpeg_extract_frames failed: "+err.Error(), true)
+		}
+		b, _ := json.Marshal(map[string]any{"frames": frames, "count": len(frames)})
+		return mcpTextResult(string(b), false)
+	case "check_ad_compliance":
+		var args struct {
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(p.Arguments, &args); err != nil {
+			return mcpTextResult("check_ad_compliance: invalid arguments: "+err.Error(), true)
+		}
+		hits := policy.CheckBannedAdWords(args.Text, nil)
+		b, _ := json.Marshal(map[string]any{"passed": len(hits) == 0, "hits": hits, "count": len(hits)})
+		return mcpTextResult(string(b), false)
 	}
 	return mcpTextResult(fmt.Sprintf("omni mcp dispatched (%s)", p.Name), false)
 }

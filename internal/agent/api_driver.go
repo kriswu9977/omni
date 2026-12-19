@@ -244,6 +244,7 @@ func (s *apiSession) Send(ctx context.Context, turn UserTurn) error {
 		Subagents:     s.opts.Subagents,
 		RunSubagent:   s.opts.RunSubagent,
 		AllowedTools:  s.opts.AllowedTools,
+		ExternalTools: s.opts.ExternalTools,
 		OnApprove:     s.awaitApproval,
 		OnEvent:       s.emit,
 	}
@@ -430,6 +431,18 @@ func (s *apiSession) streamOpenAIStep(ctx context.Context, turnID string, step i
 		"model":    model,
 		"stream":   true,
 		"messages": msgs,
+	}
+	lowModel := strings.ToLower(strings.TrimSpace(model))
+	isReasoningModel := strings.HasPrefix(lowModel, "o1") || strings.HasPrefix(lowModel, "o3") || strings.HasPrefix(lowModel, "o4")
+	if s.opts.Temperature != nil && !isReasoningModel {
+		reqBody["temperature"] = *s.opts.Temperature
+	}
+	if s.opts.MaxTokens > 0 {
+		if isReasoningModel {
+			reqBody["max_completion_tokens"] = s.opts.MaxTokens
+		} else {
+			reqBody["max_tokens"] = s.opts.MaxTokens
+		}
 	}
 	if len(tools) > 0 {
 		oaiTools := make([]map[string]any, 0, len(tools))
@@ -803,15 +816,23 @@ func (s *apiSession) streamAnthropicStep(ctx context.Context, turnID string, ste
 		model = s.cfg.Models[0].ID
 	}
 	maxTokens := 4096
+	if s.opts.MaxTokens > 0 {
+		maxTokens = s.opts.MaxTokens
+	}
 	reqBody := map[string]any{
 		"model":      model,
 		"max_tokens": maxTokens,
 		"stream":     true,
 		"messages":   msgs,
 	}
-	if enableThinking {
+	// Anthropic API forbids custom temperature != 1 when extended thinking is enabled.
+	if s.opts.Temperature != nil {
+		reqBody["temperature"] = *s.opts.Temperature
+	} else if enableThinking {
 		if budget := anthropicThinkingBudget(s.opts.Effort); budget > 0 {
-			reqBody["max_tokens"] = budget + 4096
+			if maxTokens <= budget {
+				reqBody["max_tokens"] = budget + 4096
+			}
 			reqBody["thinking"] = map[string]any{
 				"type":          "enabled",
 				"budget_tokens": budget,
@@ -1039,6 +1060,9 @@ func (s *apiSession) collectLoopTools(readOnly bool) []ToolSpec {
 	}
 	if s.opts.SubagentDepth == 0 && s.opts.RunSubagent != nil {
 		tools = append(tools, DispatchSubagentTool(s.opts.Subagents))
+	}
+	for _, ext := range s.opts.ExternalTools {
+		tools = append(tools, ext.Spec)
 	}
 	return tools
 }

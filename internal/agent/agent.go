@@ -226,33 +226,43 @@ type Event struct {
 	DurationSec    float64
 }
 
+// ExternalTool registers a dynamically injected tool (e.g. node-bound MCP tool or workflow_build/workflow_run).
+type ExternalTool struct {
+	Spec    ToolSpec
+	Execute func(ctx context.Context, rawArgsJSON string) (string, error)
+}
+
 // StartOptions configures a Driver session (§4.6.1).
 type StartOptions struct {
-	ThreadID     string
-	ProviderID   string // e.g. "claude", "codex", "antigravity", "ollama", "custom_1"
-	BinPath      string // resolved binary path for CLI drivers
-	ExtraPATH    string // login-shell PATH to inject into CLI subprocess env
-	Resume       string // prior CLI session ID for multi-turn continuation
-	Workdir      string
-	InWorktree   bool
-	ExtraDirs    []string
-	Model        string
-	Effort       Effort
-	Permission   policy.Mode
+	ThreadID      string
+	ProviderID    string // e.g. "claude", "codex", "antigravity", "ollama", "custom_1"
+	BinPath       string // resolved binary path for CLI drivers
+	ExtraPATH     string // login-shell PATH to inject into CLI subprocess env
+	Resume        string // prior CLI session ID for multi-turn continuation
+	Workdir       string
+	InWorktree    bool
+	ExtraDirs     []string
+	Model         string
+	Effort        Effort
+	Temperature   *float64       // optional API sampling temperature override
+	MaxTokens     int            // optional API max_tokens override
+	Permission    policy.Mode
 	PlanMode      bool
 	ComputerUse   *computeruse.Controller // non-nil when Computer Use is enabled for this turn
 	SubagentDepth int                     // 0 = main coordinator; >=1 = subagent (blocks infinite recursion)
 	Subagents     []SubagentDef           // available built-in + custom subagent profiles
 	RunSubagent   SubagentRunnerFunc      // dispatcher wired by Omni state runtime
 	AllowedTools  []string                // optional tool allowlist for specialized subagents
+	ExternalTools []ExternalTool          // dynamically injected MCP / coordinator tools
+	MCPConfigPath string                  // optional ephemeral scoped MCP config JSON for Claude CLI
 	SystemPrompt  string
 	RolePrompt    string           // optional focused role/workflow instructions forwarded to CLI drivers too
 	History       []HistoryMessage // full prior thread turns (used by API drivers and CLI fallback/fresh turns)
 	DeltaHistory  []HistoryMessage // out-of-band turns appended after the resumed CLI session turn
 	Policy        *policy.Policy
-	MaxSteps     int
-	Env          []string
-	OnEvent      func(Event)
+	MaxSteps      int
+	Env           []string
+	OnEvent       func(Event)
 }
 
 // Driver abstracts Official CLI Agents (Claude Code, Codex, Antigravity, etc.) and API providers.

@@ -38,6 +38,11 @@ const (
 	RunConfig
 	ComputerRead
 	ComputerAct
+	PlatformPublish
+	PriceOrPromoMod
+	AdBudgetChange
+	OrderRefundAct
+	CustomerReply
 )
 
 func (k ActionKind) String() string {
@@ -46,6 +51,7 @@ func (k ActionKind) String() string {
 		"db_query", "db_write", "ssh_exec", "sftp_write",
 		"http_request", "ext_command", "run_config",
 		"computer_read", "computer_act",
+		"platform_publish", "price_or_promo_mod", "ad_budget_change", "order_refund", "customer_reply",
 	}
 	if int(k) < len(names) {
 		return names[k]
@@ -56,7 +62,7 @@ func (k ActionKind) String() string {
 // Writes reports whether the action mutates state.
 func (k ActionKind) Writes() bool {
 	switch k {
-	case WriteFile, Push, DBWrite, SFTPWrite, ExtCommand, ComputerAct:
+	case WriteFile, Push, DBWrite, SFTPWrite, ExtCommand, ComputerAct, PlatformPublish, PriceOrPromoMod, AdBudgetChange, OrderRefundAct, CustomerReply:
 		return true
 	case HTTPRequest:
 		return true
@@ -122,6 +128,7 @@ type Policy struct {
 	AlwaysDeny     []string
 	ReadOnlyCmds   []string
 	AuditPath      string
+	Business       *BusinessGuardrails
 
 	mu      sync.Mutex
 	entries []AuditEntry
@@ -148,6 +155,7 @@ func DefaultPolicy() *Policy {
 			"go vet", "go list", "df", "du", "ps", "uptime", "journalctl", "ss",
 		},
 		AuditPath: store.AuditLogPath(),
+		Business:  func() *BusinessGuardrails { g := DefaultBusinessGuardrails(); return &g }(),
 	}
 }
 

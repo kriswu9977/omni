@@ -8,48 +8,66 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ShotSpec describes one camera shot in a 9:16 vertical AI short drama episode.
 type ShotSpec struct {
-	ID           string  `json:"id"`
-	Index        int     `json:"index"`
-	Title        string  `json:"title"`
-	Scene        string  `json:"scene,omitempty"`
-	Framing      string  `json:"framing,omitempty"`      // 特写 / 中景 / 全景 / 仰拍
-	CameraMove   string  `json:"camera_move,omitempty"`  // zoom_in | zoom_out | pan_left | pan_right | tilt_up | static
-	DurationSec  float64 `json:"duration_sec"`           // target duration in seconds (expanded automatically to fit TTS audio)
-	VisualPrompt string  `json:"visual_prompt"`          // bilingual visual prompt for AI image/video generation
-	Mood         string  `json:"mood,omitempty"`         // suspense | romance | action | warm | ancient | cyber
-	Speaker      string  `json:"speaker,omitempty"`      // character name or "旁白"
-	VoiceGender  string  `json:"voice_gender,omitempty"` // female | male | narrator
-	Dialogue     string  `json:"dialogue,omitempty"`     // spoken line + burned-in subtitle
-	Subtitle     string  `json:"subtitle,omitempty"`     // optional override subtitle text
-	Transition   string  `json:"transition,omitempty"`   // cut | fade | flash
-	KeyframePath string  `json:"keyframe_path,omitempty"`
-	AudioPath    string  `json:"audio_path,omitempty"`
-	AudioDurSec  float64 `json:"audio_dur_sec,omitempty"`
-	StartTimeSec float64 `json:"start_time_sec,omitempty"`
-	EndTimeSec   float64 `json:"end_time_sec,omitempty"`
+	ID            string   `json:"id"`
+	Index         int      `json:"index"`
+	Title         string   `json:"title"`
+	Scene         string   `json:"scene,omitempty"`
+	SceneID       string   `json:"scene_id,omitempty"`
+	CharacterIDs  []string `json:"character_ids,omitempty"` //出镜角色 ID 列表（用于自动绑定定妆参考图）
+	Framing       string   `json:"framing,omitempty"`       // 特写 / 中景 / 全景 / 仰拍
+	CameraMove    string   `json:"camera_move,omitempty"`   // zoom_in | zoom_out | pan_left | pan_right | tilt_up | static
+	DurationSec   float64  `json:"duration_sec"`            // target duration in seconds (expanded automatically to fit TTS audio)
+	VisualPrompt  string   `json:"visual_prompt"`           // bilingual visual prompt for AI image/video generation
+	Mood          string   `json:"mood,omitempty"`          // suspense | romance | action | warm | ancient | cyber
+	Speaker       string   `json:"speaker,omitempty"`       // character name or "旁白"
+	SpeakerID     string   `json:"speaker_id,omitempty"`    // CharacterAsset.ID or "narrator"
+	VoiceGender   string   `json:"voice_gender,omitempty"`  // female | male | narrator
+	Emotion       string   `json:"emotion,omitempty"`       // tense | whisper | angry | crying | calm
+	Dialogue      string   `json:"dialogue,omitempty"`      // spoken line + burned-in subtitle
+	Subtitle      string   `json:"subtitle,omitempty"`      // optional override subtitle text
+	SFXCues       []string `json:"sfx_cues,omitempty"`      // sound effect triggers e.g. ["rain_heavy","door_slam"]
+	Transition    string   `json:"transition,omitempty"`    // cut | fade | flash
+	KeyframePath  string   `json:"keyframe_path,omitempty"`
+	VideoClipPath string   `json:"video_clip_path,omitempty"` // I2V or FFmpeg motion clip path
+	LipSyncPath   string   `json:"lipsync_path,omitempty"`
+	AudioPath     string   `json:"audio_path,omitempty"`
+	AudioDurSec   float64  `json:"audio_dur_sec,omitempty"`
+	StartTimeSec  float64  `json:"start_time_sec,omitempty"`
+	EndTimeSec    float64  `json:"end_time_sec,omitempty"`
+	QAScore       int      `json:"qa_score,omitempty"`
+	QAIssues      []string `json:"qa_issues,omitempty"`
+	NeedsReroll   bool     `json:"needs_reroll,omitempty"`
+	PromptHash    string   `json:"prompt_hash,omitempty"`
 }
 
 // DramaStoryboard is the canonical structured production manifest consumed by Omni's media pipeline.
 type DramaStoryboard struct {
-	Title       string     `json:"title"`
-	Episode     string     `json:"episode"`
-	Genre       string     `json:"genre"`
-	Mood        string     `json:"mood"`
-	Aspect      string     `json:"aspect"` // "9:16"
-	Width       int        `json:"width"`
-	Height      int        `json:"height"`
-	FPS         int        `json:"fps"`
-	HookLine    string     `json:"hook_line,omitempty"`
-	OutroLine   string     `json:"outro_line,omitempty"`
-	Shots       []ShotSpec `json:"shots"`
-	MasterAudio string     `json:"master_audio,omitempty"`
-	SubtitleSRT string     `json:"subtitle_srt,omitempty"`
-	OutputMP4   string     `json:"output_mp4,omitempty"`
-	CoverPNG    string     `json:"cover_png,omitempty"`
+	SeriesID         string           `json:"series_id,omitempty"`
+	Title            string           `json:"title"`
+	Episode          string           `json:"episode"`
+	EpisodeNo        int              `json:"episode_no,omitempty"`
+	Genre            string           `json:"genre"`
+	Mood             string           `json:"mood"`
+	Aspect           string           `json:"aspect"` // "9:16"
+	Width            int              `json:"width"`
+	Height           int              `json:"height"`
+	FPS              int              `json:"fps"`
+	HookLine         string           `json:"hook_line,omitempty"`
+	OutroLine        string           `json:"outro_line,omitempty"`
+	Characters       []CharacterAsset `json:"characters,omitempty"`
+	Scenes           []SceneAsset     `json:"scenes,omitempty"`
+	Shots            []ShotSpec       `json:"shots"`
+	MasterAudio      string           `json:"master_audio,omitempty"`
+	SubtitleSRT      string           `json:"subtitle_srt,omitempty"`
+	SubtitleASS      string           `json:"subtitle_ass,omitempty"`
+	OutputMP4        string           `json:"output_mp4,omitempty"`
+	CoverPNG         string           `json:"cover_png,omitempty"`
+	JianyingDraftDir string           `json:"jianying_draft_dir,omitempty"`
 }
 
 var (
@@ -58,22 +76,30 @@ var (
 	reDialogue  = regexp.MustCompile(`^([^：:\n]{1,12})[：:]\s*[「“"']?(.+?)[」”"']?$`)
 )
 
-// LoadOrParseStoryboard loads drama/ep01_storyboard.json if valid on disk, otherwise extracts
-// structured shots from Agent markdown/JSON outputs (storyboardText, scriptText, bibleText)
-// and guarantees a rich, playable multi-shot 9:16 storyboard.
+// LoadOrParseStoryboard extracts structured shots from fresh Agent outputs (or disk JSON when
+// no newer output is available) and guarantees a rich, playable multi-shot 9:16 storyboard.
 func LoadOrParseStoryboard(workDir, brief, bibleText, scriptText, storyboardText string) *DramaStoryboard {
-	// 1. Try existing disk storyboard JSON first (if n4 agent wrote a real file)
-	if workDir != "" {
+	return LoadOrParseStoryboardSince(workDir, brief, bibleText, scriptText, storyboardText, time.Time{})
+}
+
+// LoadOrParseStoryboardSince prevents stale drama/ep01_storyboard.json files from earlier runs
+// from shadowing a new story: it checks disk first ONLY if modified during the current run,
+// otherwise parses fresh Agent JSON / Markdown outputs from this run before any legacy fallback.
+func LoadOrParseStoryboardSince(workDir, brief, bibleText, scriptText, storyboardText string, runStartedAt time.Time) *DramaStoryboard {
+	// 1. If Agent wrote drama/ep01_storyboard.json during THIS run, prefer that canonical file.
+	if workDir != "" && !runStartedAt.IsZero() {
 		diskPath := filepath.Join(workDir, "drama", "ep01_storyboard.json")
-		if raw, err := os.ReadFile(diskPath); err == nil {
-			if sb := tryParseStoryboardJSON(string(raw)); sb != nil && len(sb.Shots) >= 2 {
-				normalizeStoryboard(sb, brief, bibleText, scriptText)
-				return sb
+		if fi, err := os.Stat(diskPath); err == nil && !fi.ModTime().Before(runStartedAt.Add(-time.Second)) {
+			if raw, rerr := os.ReadFile(diskPath); rerr == nil {
+				if sb := tryParseStoryboardJSON(string(raw)); sb != nil && len(sb.Shots) >= 2 {
+					normalizeStoryboard(sb, brief, bibleText, scriptText)
+					return sb
+				}
 			}
 		}
 	}
 
-	// 2. Try parsing JSON block directly from Agent outputs (n4 -> n3)
+	// 2. Parse JSON block directly from current run Agent outputs (n7/n4 -> n6/n3).
 	for _, txt := range []string{storyboardText, scriptText} {
 		if sb := tryParseStoryboardJSON(txt); sb != nil && len(sb.Shots) >= 2 {
 			normalizeStoryboard(sb, brief, bibleText, scriptText)
@@ -81,8 +107,24 @@ func LoadOrParseStoryboard(workDir, brief, bibleText, scriptText, storyboardText
 		}
 	}
 
-	// 3. Parse structured Markdown shots / scenes / dialogues from n4 + n3 + n2
-	sb := parseMarkdownStoryboard(brief, bibleText, scriptText, storyboardText)
+	// 3. Parse structured Markdown shots / dialogues from current run Agent outputs.
+	sb, usedFallback := parseMarkdownStoryboardWithFlag(brief, bibleText, scriptText, storyboardText)
+	if !usedFallback {
+		normalizeStoryboard(sb, brief, bibleText, scriptText)
+		return sb
+	}
+
+	// 4. For direct legacy callers without runStartedAt, check pre-existing disk JSON before generic fallback.
+	if workDir != "" && runStartedAt.IsZero() {
+		diskPath := filepath.Join(workDir, "drama", "ep01_storyboard.json")
+		if raw, err := os.ReadFile(diskPath); err == nil {
+			if diskSB := tryParseStoryboardJSON(string(raw)); diskSB != nil && len(diskSB.Shots) >= 2 {
+				normalizeStoryboard(diskSB, brief, bibleText, scriptText)
+				return diskSB
+			}
+		}
+	}
+
 	normalizeStoryboard(sb, brief, bibleText, scriptText)
 	return sb
 }
@@ -176,20 +218,30 @@ func shotFromMap(idx int, m map[string]any) ShotSpec {
 		Index:        idx,
 		Title:        title,
 		Scene:        anyStr(m, "scene", "location", "setting"),
+		SceneID:      anyStr(m, "scene_id", "sceneId"),
+		CharacterIDs: anyStrSlice(m, "character_ids", "characterIds", "characters"),
 		Framing:      firstNonEmptyStr(anyStr(m, "framing", "shot_size", "景别"), defaultFraming(idx)),
 		CameraMove:   normalizeCameraMove(anyStr(m, "camera_move", "camera", "motion", "运镜"), idx),
 		DurationSec:  dur,
 		VisualPrompt: prompt,
 		Mood:         anyStr(m, "mood", "emotion", "atmosphere", "情绪"),
 		Speaker:      anyStr(m, "speaker", "character", "role", "角色"),
+		SpeakerID:    anyStr(m, "speaker_id", "speakerId"),
 		VoiceGender:  anyStr(m, "voice_gender", "gender"),
+		Emotion:      anyStr(m, "emotion", "tone", "情绪标注"),
 		Dialogue:     dialogue,
 		Subtitle:     anyStr(m, "subtitle", "caption"),
+		SFXCues:      anyStrSlice(m, "sfx_cues", "sfxCues", "sfx"),
 		Transition:   firstNonEmptyStr(anyStr(m, "transition", "转场"), "fade"),
 	}
 }
 
 func parseMarkdownStoryboard(brief, bibleText, scriptText, storyboardText string) *DramaStoryboard {
+	sb, _ := parseMarkdownStoryboardWithFlag(brief, bibleText, scriptText, storyboardText)
+	return sb
+}
+
+func parseMarkdownStoryboardWithFlag(brief, bibleText, scriptText, storyboardText string) (*DramaStoryboard, bool) {
 	combined := strings.TrimSpace(storyboardText)
 	if combined == "" {
 		combined = strings.TrimSpace(scriptText)
@@ -296,14 +348,16 @@ func parseMarkdownStoryboard(brief, bibleText, scriptText, storyboardText string
 
 	// Fallback: if LLM output was ultra-short or abstract, synthesize a crisp 6-shot dramatic pilot episode
 	// derived directly from the user's brief so the produced MP4 is ALWAYS a complete dramatic short!
+	usedFallback := false
 	if len(sb.Shots) < 3 {
 		sb.Shots = buildFallbackDramaShots(sb.Title, sb.Mood, brief)
+		usedFallback = true
 	}
 	// Cap single-episode quick render to 12 shots so rendering stays fast (<20s) and punchy (~45-65s short drama)
 	if len(sb.Shots) > 12 {
 		sb.Shots = sb.Shots[:12]
 	}
-	return sb
+	return sb, usedFallback
 }
 
 type scriptDialogue struct {
@@ -619,4 +673,40 @@ func firstNonEmptyStr(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func anyStrSlice(m map[string]any, keys ...string) []string {
+	for _, k := range keys {
+		raw, ok := m[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch arr := raw.(type) {
+		case []any:
+			var out []string
+			for _, it := range arr {
+				if s := strings.TrimSpace(fmt.Sprint(it)); s != "" {
+					out = append(out, s)
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		case []string:
+			if len(arr) > 0 {
+				return append([]string(nil), arr...)
+			}
+		case string:
+			if strings.TrimSpace(arr) != "" {
+				var out []string
+				for _, part := range strings.Split(arr, ",") {
+					if p := strings.TrimSpace(part); p != "" {
+						out = append(out, p)
+					}
+				}
+				return out
+			}
+		}
+	}
+	return nil
 }

@@ -24,8 +24,12 @@ func loadPreviewBitmap(path string) *ui.Bitmap {
 	if path == "" {
 		return nil
 	}
+	cacheKey := path
+	if fi, err := os.Stat(path); err == nil {
+		cacheKey = fmt.Sprintf("%s#%d", path, fi.ModTime().UnixNano())
+	}
 	previewBmpMu.Lock()
-	if bmp, ok := previewBmpCache[path]; ok {
+	if bmp, ok := previewBmpCache[cacheKey]; ok {
 		previewBmpMu.Unlock()
 		return bmp
 	}
@@ -40,14 +44,14 @@ func loadPreviewBitmap(path string) *ui.Bitmap {
 		return nil
 	}
 	previewBmpMu.Lock()
-	if _, exists := previewBmpCache[path]; !exists {
+	if _, exists := previewBmpCache[cacheKey]; !exists {
 		if len(previewBmpOrder) >= 24 {
 			evict := previewBmpOrder[0]
 			previewBmpOrder = previewBmpOrder[1:]
 			delete(previewBmpCache, evict)
 		}
-		previewBmpCache[path] = bmp
-		previewBmpOrder = append(previewBmpOrder, path)
+		previewBmpCache[cacheKey] = bmp
+		previewBmpOrder = append(previewBmpOrder, cacheKey)
 	}
 	previewBmpMu.Unlock()
 	return bmp

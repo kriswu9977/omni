@@ -103,7 +103,7 @@ func BuiltinTools(readOnly bool) []ToolSpec {
 		},
 	}
 	if readOnly {
-		return readTools
+		return append(readTools, MediaAndHTTPTools(true)...)
 	}
 	writeTools := []ToolSpec{
 		{
@@ -133,7 +133,7 @@ func BuiltinTools(readOnly bool) []ToolSpec {
 			},
 		},
 	}
-	return append(readTools, writeTools...)
+	return append(append(readTools, writeTools...), MediaAndHTTPTools(false)...)
 }
 
 // ToolCall represents a single model-requested tool invocation.
@@ -185,6 +185,7 @@ type ToolExecutor struct {
 	Subagents     []SubagentDef
 	RunSubagent   SubagentRunnerFunc
 	AllowedTools  []string
+	ExternalTools []ExternalTool
 	OnApprove     ApprovalFunc
 	OnEvent       func(Event)
 
@@ -316,6 +317,21 @@ func FilterTools(specs []ToolSpec, allowed []string) []ToolSpec {
 
 // Execute runs a single ToolCall, emits structured Omni UI events, and returns the tool result for the model.
 func (e *ToolExecutor) Execute(ctx context.Context, call ToolCall) ToolExecResult {
+	// Dispatch registered external tools (node-bound MCP tools or coordinator workflow tools)
+	for _, ext := range e.ExternalTools {
+		if ext.Spec.Name == call.Name && ext.Execute != nil {
+			itemID := fmt.Sprintf("ext_%s_%d", call.Name, time.Now().UnixNano())
+			e.emit(Event{Kind: EvItemStarted, ItemID: itemID, ItemKind: "explore", Title: "调用外部工具: " + call.Name})
+			out, err := ext.Execute(ctx, call.Arguments)
+			if err != nil {
+				e.emit(Event{Kind: EvItemCompleted, ItemID: itemID, ItemKind: "explore", Title: "外部工具失败: " + call.Name, Output: err.Error(), Result: "失败", ResultOK: false})
+				return ToolExecResult{Output: err.Error(), IsError: true, ItemKind: "explore", Title: "外部工具失败: " + call.Name}
+			}
+			e.emit(Event{Kind: EvItemCompleted, ItemID: itemID, ItemKind: "explore", Title: "外部工具完成: " + call.Name, Output: out, Result: "成功", ResultOK: true})
+			return ToolExecResult{Output: out, IsError: false, ItemKind: "explore", Title: "外部工具: " + call.Name}
+		}
+	}
+
 	if len(e.AllowedTools) > 0 && call.Name != "dispatch_subagent" {
 		allowed := false
 		for _, a := range e.AllowedTools {
@@ -352,6 +368,12 @@ func (e *ToolExecutor) Execute(ctx context.Context, call ToolCall) ToolExecResul
 		return e.execWriteFile(ctx, call)
 	case "run_command":
 		return e.execRunCommand(ctx, call)
+	case "http_request":
+		return e.execHTTPRequest(ctx, call)
+	case "ffmpeg_media":
+		return e.execFFmpegMedia(ctx, call)
+	case "check_ad_compliance":
+		return e.execCheckAdCompliance(call)
 	case "computer_screenshot":
 		return e.execComputerScreenshot(ctx, call)
 	case "computer_ui_tree":

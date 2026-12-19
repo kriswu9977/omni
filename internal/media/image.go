@@ -66,6 +66,19 @@ type KeyframeBuildResult struct {
 // Uses configured AI Image Generation API first (in parallel), then fills any remaining shots + poster
 // via Omni's native macOS CoreGraphics Cinema Renderer (with pure-Go PNG fallback).
 func GenerateKeyframes(ctx context.Context, sb *DramaStoryboard, assetsDir string, imgCfg ImageAPIConfig) (KeyframeBuildResult, error) {
+	return GenerateKeyframesWithCast(ctx, sb, nil, assetsDir, imgCfg, nil)
+}
+
+// GenerateKeyframesWithCast renders shot keyframes grounded in locked CharacterAsset & SceneAsset reference
+// images, skipping already-rendered unchanged shots unless listed in rerollShotIDs.
+func GenerateKeyframesWithCast(
+	ctx context.Context,
+	sb *DramaStoryboard,
+	cast *CastDesign,
+	assetsDir string,
+	imgCfg ImageAPIConfig,
+	rerollShotIDs map[string]bool,
+) (KeyframeBuildResult, error) {
 	if sb == nil || len(sb.Shots) == 0 {
 		return KeyframeBuildResult{}, fmt.Errorf("storyboard has no shots")
 	}
@@ -81,6 +94,10 @@ func GenerateKeyframes(ctx context.Context, sb *DramaStoryboard, assetsDir strin
 		p := filepath.Join(kfDir, fmt.Sprintf("%s.png", sb.Shots[i].ID))
 		sb.Shots[i].KeyframePath = p
 		paths[i] = p
+		// Remove stale file when explicitly rerolling this shot
+		if len(rerollShotIDs) > 0 && (rerollShotIDs[sb.Shots[i].ID] || sb.Shots[i].NeedsReroll) {
+			_ = os.Remove(p)
+		}
 	}
 
 	aiCount := 0
@@ -91,19 +108,59 @@ func GenerateKeyframes(ctx context.Context, sb *DramaStoryboard, assetsDir strin
 			sem = make(chan struct{}, 3)
 		)
 		for i := range sb.Shots {
-			sh := sb.Shots[i]
+			idx := i
+			sh := sb.Shots[idx]
+			// Collect character & scene reference images + appearance consistency anchors
+			var refImages []string
+			var anchorNotes []string
+			if cast != nil {
+				for _, cid := range sh.CharacterIDs {
+					if ch := cast.FindCharacter(cid); ch != nil {
+						if ch.SelectedRefPath != "" {
+							refImages = append(refImages, ch.SelectedRefPath)
+						}
+						if ch.AppearancePrompt != "" {
+							anchorNotes = append(anchorNotes, fmt.Sprintf("[%s: %s]", ch.Name, ch.AppearancePrompt))
+						}
+					}
+				}
+				if len(refImages) == 0 && sh.Speaker != "" && sh.Speaker != "旁白" {
+					if ch := cast.FindCharacter(firstNonEmptyStr(sh.SpeakerID, sh.Speaker)); ch != nil {
+						if ch.SelectedRefPath != "" {
+							refImages = append(refImages, ch.SelectedRefPath)
+						}
+						if ch.AppearancePrompt != "" {
+							anchorNotes = append(anchorNotes, fmt.Sprintf("[%s: %s]", ch.Name, ch.AppearancePrompt))
+						}
+					}
+				}
+				if sh.SceneID != "" {
+					if sc := cast.FindScene(sh.SceneID); sc != nil && sc.RefImagePath != "" {
+						refImages = append(refImages, sc.RefImagePath)
+					}
+				}
+			}
+			fullPrompt := fmt.Sprintf("Vertical 9:16 cinematic film still for Chinese short drama, photorealistic lighting, shallow depth of field, preserve exact character faces and wardrobe from reference images, NO text or watermarks. %s", sh.VisualPrompt)
+			if len(anchorNotes) > 0 {
+				fullPrompt += " Character anchors: " + strings.Join(anchorNotes, " ")
+			}
+			h := computeShotPromptHash(fullPrompt, refImages)
+			if fi, serr := os.Stat(sh.KeyframePath); serr == nil && fi.Size() > 1024 && sh.PromptHash == h && !rerollShotIDs[sh.ID] && !sh.NeedsReroll {
+				continue
+			}
+			sb.Shots[idx].PromptHash = h
+
 			wg.Add(1)
 			sem <- struct{}{}
-			go func(shot ShotSpec) {
+			go func(shot ShotSpec, prompt string, refs []string) {
 				defer func() {
 					<-sem
 					wg.Done()
 				}()
-				prompt := fmt.Sprintf("Vertical 9:16 cinematic film still for Chinese short drama, photorealistic lighting, shallow depth of field, NO text or watermarks. %s", shot.VisualPrompt)
 				var pngBytes []byte
 				var err error
 				if imgCfg.Kind == "gemini" {
-					pngBytes, err = callGeminiImageAPI(ctx, imgCfg, prompt)
+					pngBytes, err = callGeminiImageWithRefs(ctx, imgCfg, prompt, refs)
 				} else {
 					pngBytes, err = callOpenAIImageAPI(ctx, imgCfg, prompt)
 				}
@@ -114,7 +171,7 @@ func GenerateKeyframes(ctx context.Context, sb *DramaStoryboard, assetsDir strin
 						mu.Unlock()
 					}
 				}
-			}(sh)
+			}(sh, fullPrompt, refImages)
 		}
 		wg.Wait()
 	}
@@ -152,13 +209,53 @@ func GenerateKeyframes(ctx context.Context, sb *DramaStoryboard, assetsDir strin
 	}, nil
 }
 
+// GenerateSingleImage invokes the configured AI Image Generation API (Gemini with optional
+// reference images or OpenAI-compatible images/generations) and returns raw PNG/image bytes.
+func GenerateSingleImage(ctx context.Context, cfg ImageAPIConfig, prompt string, refImages []string) ([]byte, error) {
+	if !cfg.IsConfigured() {
+		return nil, fmt.Errorf("image generation API is not configured")
+	}
+	if strings.EqualFold(cfg.Kind, "openai") {
+		return callOpenAIImageAPI(ctx, cfg, prompt)
+	}
+	return callGeminiImageWithRefs(ctx, cfg, prompt, refImages)
+}
+
 func callGeminiImageAPI(ctx context.Context, cfg ImageAPIConfig, prompt string) ([]byte, error) {
+	return callGeminiImageWithRefs(ctx, cfg, prompt, nil)
+}
+
+func callGeminiImageWithRefs(ctx context.Context, cfg ImageAPIConfig, prompt string, refImagePaths []string) ([]byte, error) {
 	model := firstNonEmptyStr(cfg.Model, "gemini-2.5-flash-image")
 	base := strings.TrimRight(firstNonEmptyStr(cfg.BaseURL, "https://generativelanguage.googleapis.com"), "/")
 	url := fmt.Sprintf("%s/v1beta/models/%s:generateContent?key=%s", base, model, cfg.APIKey)
+	parts := []map[string]any{{"text": prompt}}
+	// Attach up to 3 character/scene reference PNGs for identity consistency
+	attached := 0
+	for _, rp := range refImagePaths {
+		if attached >= 3 || strings.TrimSpace(rp) == "" {
+			continue
+		}
+		if raw, err := os.ReadFile(rp); err == nil && len(raw) > 512 && len(raw) <= 8*1024*1024 {
+			mime := "image/png"
+			low := strings.ToLower(rp)
+			if strings.HasSuffix(low, ".jpg") || strings.HasSuffix(low, ".jpeg") {
+				mime = "image/jpeg"
+			} else if strings.HasSuffix(low, ".webp") {
+				mime = "image/webp"
+			}
+			parts = append(parts, map[string]any{
+				"inlineData": map[string]any{
+					"mimeType": mime,
+					"data":     base64.StdEncoding.EncodeToString(raw),
+				},
+			})
+			attached++
+		}
+	}
 	body, _ := json.Marshal(map[string]any{
 		"contents": []map[string]any{{
-			"parts": []map[string]any{{"text": prompt}},
+			"parts": parts,
 		}},
 		"generationConfig": map[string]any{
 			"responseModalities": []string{"IMAGE"},

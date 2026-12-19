@@ -131,6 +131,9 @@ func BuildCLIArgs(providerID, prompt string, opts StartOptions, resumeID string)
 		if resumeID != "" {
 			args = append(args, "--resume", resumeID)
 		}
+		if strings.TrimSpace(opts.MCPConfigPath) != "" {
+			args = append(args, "--mcp-config", strings.TrimSpace(opts.MCPConfigPath), "--strict-mcp-config")
+		}
 		return args
 
 	case "codex":

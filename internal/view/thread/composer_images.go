@@ -24,12 +24,17 @@ var (
 )
 
 // cachedAttachmentBitmap decodes and caches a persistent ui.Bitmap for an image file path (LRU bounded to 48).
+// Cache keys include file modification time so newly regenerated/rerolled images refresh immediately.
 func cachedAttachmentBitmap(path string) *ui.Bitmap {
 	if path == "" {
 		return nil
 	}
+	cacheKey := path
+	if fi, err := os.Stat(path); err == nil {
+		cacheKey = fmt.Sprintf("%s#%d", path, fi.ModTime().UnixNano())
+	}
 	attachBmpMu.Lock()
-	if bmp, ok := attachBmpCache[path]; ok {
+	if bmp, ok := attachBmpCache[cacheKey]; ok {
 		attachBmpMu.Unlock()
 		return bmp
 	}
@@ -44,14 +49,14 @@ func cachedAttachmentBitmap(path string) *ui.Bitmap {
 		return nil
 	}
 	attachBmpMu.Lock()
-	if _, exists := attachBmpCache[path]; !exists {
+	if _, exists := attachBmpCache[cacheKey]; !exists {
 		if len(attachBmpOrder) >= 48 {
 			evict := attachBmpOrder[0]
 			attachBmpOrder = attachBmpOrder[1:]
 			delete(attachBmpCache, evict)
 		}
-		attachBmpCache[path] = bmp
-		attachBmpOrder = append(attachBmpOrder, path)
+		attachBmpCache[cacheKey] = bmp
+		attachBmpOrder = append(attachBmpOrder, cacheKey)
 	}
 	attachBmpMu.Unlock()
 	return bmp

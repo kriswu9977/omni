@@ -33,6 +33,7 @@ import (
 	"omni/internal/gitx"
 	"omni/internal/nav"
 	"omni/internal/policy"
+	"omni/internal/workflow"
 	"omni/internal/runcfg"
 	"omni/internal/state"
 	"omni/internal/view/dock"
@@ -4414,27 +4415,27 @@ func TestPerformanceSwitchingWorkflowGalleryAndSubagentsUI(t *testing.T) {
 	a.State.ActiveWfID = ""
 	tt := ui.NewTester(a.View, 1440, 900)
 	tt.Frame()
-	if !tt.HasText("AI 短剧全流程制作") || !tt.HasText("浏览全部预制模板 (8)") {
+	if !tt.HasText("AI 短剧全流程制作") || !tt.HasText("浏览全部预制模板 (13)") {
 		t.Fatalf("expected featured AI Short Drama template on Workflow Studio empty state, texts=%v", tt.Texts())
 	}
 	maybeSavePNG(tt, "omni-v19-workflow-empty-featured.png")
 
-	// Open full Template Gallery modal
+	// Open full Template Gallery modal (verify both AIGC drama and new E-Commerce category!)
 	a.State.WfGalleryOpen = true
 	tt.Frame()
-	if !tt.HasText("预制工作流模板库") || !tt.HasText("爆款内容多平台改编分发") {
-		t.Fatalf("expected Workflow Template Gallery modal, texts=%v", tt.Texts())
+	if !tt.HasText("预制工作流模板库") || !tt.HasText("电商自运营") || !tt.HasText("自运营电商 · 商品视觉/视频制作与多平台上架") || !tt.HasText("爆款内容多平台改编分发") {
+		t.Fatalf("expected Workflow Template Gallery modal with Drama & E-Commerce templates, texts=%v", tt.Texts())
 	}
 	maybeSavePNG(tt, "omni-v19-workflow-gallery.png")
 
 	// Instantiate AI Short Drama workflow and render its DAG canvas
 	dramaWf := a.State.CreateWorkflow("ai_short_drama")
-	if len(dramaWf.Nodes) != 11 {
-		t.Fatalf("expected 11 nodes in AI Short Drama workflow, got %d", len(dramaWf.Nodes))
+	if len(dramaWf.Nodes) != 16 {
+		t.Fatalf("expected 16 nodes in AI Short Drama workflow, got %d", len(dramaWf.Nodes))
 	}
 	a.State.WfZoom = 0.72
 	tt.Frame()
-	if !tt.HasText("AI 短剧全流程制作") || !tt.HasText("故事大纲与角色人设") {
+	if !tt.HasText("AI 短剧全流程制作") || !tt.HasText("总策划与角色清单") || !tt.HasText("角色美术与场景设计") {
 		t.Fatalf("expected AI Short Drama workflow rendered on canvas, texts=%v", tt.Texts())
 	}
 	maybeSavePNG(tt, "omni-v19-workflow-ai-short-drama.png")
@@ -4568,7 +4569,7 @@ printf '%%s\n' '{"event":"result","result":{"conversation_id":"agy_wf_followup_9
 	if err != nil {
 		t.Fatalf("expected SUMMARY.md on disk at %s: %v", rec.ReportPath, err)
 	}
-	if !strings.Contains(string(reportBytes), "工作流执行报告") || !strings.Contains(string(reportBytes), "故事大纲与角色人设") {
+	if !strings.Contains(string(reportBytes), "工作流执行报告") || !strings.Contains(string(reportBytes), "角色美术与场景设计") {
 		t.Fatalf("unexpected SUMMARY.md contents:\n%s", string(reportBytes))
 	}
 	// Verify per-node .md files were created inside OutputDir
@@ -4592,6 +4593,15 @@ printf '%%s\n' '{"event":"result","result":{"conversation_id":"agy_wf_followup_9
 	}
 	if srtBytes, serr := os.ReadFile(filepath.Join(projDir, "drama", "assets", "ep01.srt")); serr != nil || !strings.Contains(string(srtBytes), "-->") {
 		t.Fatalf("expected real millisecond ep01.srt subtitles generated (err=%v)", serr)
+	}
+	if _, serr := os.Stat(filepath.Join(projDir, "drama", "cast_design.json")); serr != nil {
+		t.Fatalf("expected drama/cast_design.json generated: %v", serr)
+	}
+	if _, serr := os.Stat(filepath.Join(projDir, "drama", "assets", "ep01.ass")); serr != nil {
+		t.Fatalf("expected stylized drama/assets/ep01.ass subtitles generated: %v", serr)
+	}
+	if _, serr := os.Stat(filepath.Join(projDir, "drama", "jianying_draft_ep01", "draft_content.json")); serr != nil {
+		t.Fatalf("expected Jianying draft_content.json generated: %v", serr)
 	}
 	hasRealMP4 := rec.VideoPath != ""
 	if hasRealMP4 {
@@ -4665,9 +4675,16 @@ printf '%%s\n' '{"event":"result","result":{"conversation_id":"agy_wf_followup_9
 	}
 	maybeSavePNG(tt, "omni-v24-workflow-drama-logs.png")
 
-	// Clicking Back inside Workflow Canvas opens the Workflow Hub ("我的工作流" + Featured Templates + Back button)
-	a.State.WfShowHub = true
+	// Clicking Back inside Workflow Canvas MUST open the Workflow Hub even when entered from Automations!
+	a.State.WfReturnView = "automations"
 	tt.Frame()
+	if err := tt.Click("返回工作流列表"); err != nil {
+		t.Fatalf("click 返回工作流列表 failed: %v", err)
+	}
+	tt.Frame()
+	if a.State.View != "workflows" || !a.State.WfShowHub {
+		t.Fatalf("expected Canvas Back button to open Workflow Hub instead of jumping back to automations, view=%q hub=%v", a.State.View, a.State.WfShowHub)
+	}
 	if !tt.HasText("我的工作流 (1)") || !tt.HasText("进入画布") || !tt.HasText("返回") {
 		t.Fatalf("expected Workflow Hub with My Workflows card & Back button, texts=%v", tt.Texts())
 	}
@@ -6517,5 +6534,217 @@ func TestUserMessageRightAlignedAndOperationsCollapsedByDefault(t *testing.T) {
 	tt.Frame()
 	if tt.HasText("otool -l ./omni") {
 		t.Fatalf("expected individual operation steps hidden again after re-collapsing, texts=%v", tt.Texts())
+	}
+}
+
+func TestWorkflowStudioV2CanvasInspectorCopilotAndRunModalUI(t *testing.T) {
+	a := New()
+	a.State.SetLocale("zh-CN")
+	a.State.SetIDEHidden(true)
+	a.State.View = "workflows"
+	a.State.WfShowHub = true
+
+	// 1. Workflow Hub shows top natural-language Copilot bar
+	tt := ui.NewTester(a.View, 1440, 900)
+	tt.Frame()
+	if !tt.HasText("AI 生成工作流") {
+		t.Fatalf("expected Hub natural-language AI workflow bar, texts=%v", tt.Texts())
+	}
+
+	// 2. Build a v2 workflow with Start.InputSchema, Agent (empty Provider/Model + MCP×1), Custom Script (Python), Switch (IF/ELIF/ELSE), and Loop edge
+	wf := &workflow.Workflow{
+		ID:       "wf_v2_ui",
+		Name:     "Studio v2 验收工作流",
+		Defaults: workflow.Defaults{Model: "deepseek-r1", Concurrency: 2},
+		Nodes: []workflow.Node{
+			{
+				ID: "n1", Type: "trigger", Label: "需求输入", Icon: "hand", X: 40, Y: 160,
+				InputSchema: []workflow.VarField{{Name: "topic", Type: "string", Required: true, Default: "测试主题"}},
+			},
+			{
+				ID: "n2", Type: "agent", Label: "分析 Agent", Icon: "bot", X: 320, Y: 160,
+				MCPBindings: []workflow.MCPNodeBinding{{ServerID: "mcp_demo"}},
+			},
+			{
+				ID: "n3", Type: "tool", Label: "Python 清洗", Icon: "code", X: 600, Y: 160,
+				ToolCfg: &workflow.ToolConfig{Kind: "script", ScriptLang: "python", ScriptSource: "inline", ScriptCode: "print('{}')"},
+			},
+			{
+				ID: "n4", Type: "cond", Label: "三路路由", Icon: "split", X: 880, Y: 160,
+				Branches: []workflow.ConditionBranch{
+					{ID: "if", Label: "高分", Conditions: []workflow.ConditionRule{{LeftVar: "n3.score", Op: "gte", RightVal: "90"}}},
+					{ID: "elif_1", Label: "中分", Conditions: []workflow.ConditionRule{{LeftVar: "n3.score", Op: "gte", RightVal: "60"}}},
+					{ID: "else", Label: "返修", IsElse: true},
+				},
+			},
+		},
+		Edges: []workflow.Edge{
+			{From: "n1", To: "n2"},
+			{From: "n2", To: "n3"},
+			{From: "n3", To: "n4"},
+			{From: "n4", To: "n2", Branch: "else", Loop: true, MaxIterations: 3, LoopCfg: &workflow.LoopConfig{Enabled: true, Mode: "while", MaxIterations: 3, OnMaxReached: "continue"}},
+		},
+	}
+	a.State.MCPServers = append(a.State.MCPServers, &state.MCPServer{ID: "mcp_demo", Name: "DemoMCP", Enabled: true, ToolNames: []string{"search_docs"}})
+	a.State.Workflows = append([]*workflow.Workflow{wf}, a.State.Workflows...)
+	a.State.ActiveWfID = wf.ID
+	a.State.WfShowHub = false
+	a.State.WfPaletteOpen = true
+	a.State.WfInspectorOpen = true
+	a.State.WfInspectorTab = "config"
+	a.State.WfSelectedID = "n2"
+	a.State.WfSelectedEdge = -1
+	a.State.WfRevision++
+
+	tt.Frame()
+	// Verify per-frame render does NOT clobber empty node.Provider / node.Model!
+	if wf.Nodes[1].Provider != "" || wf.Nodes[1].Model != "" {
+		t.Fatalf("render must NOT mutate empty node Provider/Model, got prov=%q model=%q", wf.Nodes[1].Provider, wf.Nodes[1].Model)
+	}
+	// Verify capability badges & 3-tab Inspector & zero per-node Computer Use pill
+	if !tt.HasText("MCP×1") || !tt.HasText("PY") {
+		t.Fatalf("expected MCP×1 and PY capability badges on canvas, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("配置") || !tt.HasText("运行 I/O") || !tt.HasText("✨ AI 对话") {
+		t.Fatalf("expected 3-tab Inspector, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("节点级 MCP 挂载（已选 1）") {
+		t.Fatalf("expected per-node MCP binding section in Inspector, texts=%v", tt.Texts())
+	}
+	for _, txt := range tt.Texts() {
+		if txt == "Computer Use" {
+			t.Fatalf("per-node Computer Use tool pill must NOT exist in Workflow Inspector")
+		}
+	}
+
+	// 3. Select loop edge -> shows LoopConfig editor
+	a.State.WfSelectedEdge = 3
+	a.State.WfSelectedID = ""
+	tt.Frame()
+	if !tt.HasText("可视化循环回边 (LoopConfig)") || !tt.HasText("While") {
+		t.Fatalf("expected LoopConfig editor when loop edge selected, texts=%v", tt.Texts())
+	}
+
+	// 4. Switch to Run I/O tab with failed snapshot -> shows AI Diagnose & Fix button
+	a.State.WfSelectedEdge = -1
+	a.State.WfSelectedID = "n2"
+	a.State.WfInspectorTab = "io"
+	a.State.WfNodeSnapshots = map[string]map[string][]workflow.NodeRunSnapshot{
+		wf.ID: {"n2": {{NodeID: "n2", Iter: 1, Status: "failed", Error: "mock failure", Outputs: map[string]any{"ok": false}}}},
+	}
+	tt.Frame()
+	if !tt.HasText("✨ AI 诊断修复") || !tt.HasText("Pin 输出") {
+		t.Fatalf("expected Run I/O tab with AI Diagnose & Fix and Pin button, texts=%v", tt.Texts())
+	}
+
+	// 5. Switch to Copilot tab -> renders Workflow Copilot panel
+	a.State.WfInspectorTab = "copilot"
+	tt.Frame()
+	if !tt.HasText("工作流 AI 对话构建") {
+		t.Fatalf("expected Workflow Copilot panel, texts=%v", tt.Texts())
+	}
+
+	// 6. Clicking Run switches directly to the workflow execution Thread and pauses in-thread
+	// waiting for the user's input (Claude-style interactive waiting card + Composer prompt).
+	if err := tt.Click("试运行"); err != nil {
+		t.Fatalf("click 试运行 failed: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if a.State.PendingWorkflowGateForThread(a.State.ThreadID) != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	tt.Frame()
+	if a.State.View != "thread" || !tt.HasText("等待输入启动内容") || !tt.HasText("使用默认值继续") {
+		t.Fatalf("expected Claude-style in-thread start input card, view=%q texts=%v", a.State.View, tt.Texts())
+	}
+	// Reply via Composer -> wakes workflow and finishes cleanly
+	a.State.SubmitComposer("测试自定义主题内容")
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if th := a.State.ActiveThread(); th != nil && th.Status != "running" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tt.Frame()
+	if a.State.PendingWorkflowGateForThread(a.State.ThreadID) != nil {
+		t.Fatalf("expected pending workflow gate to clear after user reply")
+	}
+}
+
+func TestWorkflowCastSheetInlineGalleryAndPreviewUI(t *testing.T) {
+	a := New()
+	a.State.SetLocale("zh-CN")
+	a.State.SetIDEHidden(true)
+
+	dir := t.TempDir()
+	mkPNG := func(name string) string {
+		p := filepath.Join(dir, name)
+		img := image.NewRGBA(image.Rect(0, 0, 90, 160))
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := png.Encode(f, img); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		return p
+	}
+	img1 := mkPNG("char_lin_v1.png")
+	img2 := mkPNG("char_su_v1.png")
+	img3 := mkPNG("scene_hall.png")
+
+	refs := []agent.ContextRef{
+		{Kind: "img", Label: "林渊 · 定妆 v1", ImagePath: img1, Width: 90, Height: 160},
+		{Kind: "img", Label: "苏晚 · 定妆 v1", ImagePath: img2, Width: 90, Height: 160},
+		{Kind: "img", Label: "场景 · 雨夜大厅", ImagePath: img3, Width: 90, Height: 160},
+	}
+
+	th := &state.Thread{
+		ID:     "th_cast_gallery",
+		Title:  "[工作流] AI 短剧全流程制作",
+		Status: "done",
+		Messages: []state.ThreadMessage{
+			{ID: "m1", Role: "user", Text: "生成悬疑短剧"},
+			{
+				ID:   "m2",
+				Role: "agent",
+				Blocks: []state.MessageBlock{
+					{
+						ItemID:         "wf_node_n4",
+						Kind:           "subagent",
+						Title:          "角色定妆三视图与场景图生成",
+						SubagentType:   "tool",
+						SubagentStatus: "done",
+						Result:         "1.2s",
+						ResultOK:       true,
+						Expanded:       false, // collapsed by default; gallery MUST still render inline!
+						FolderPath:     dir,
+						MediaImages:    refs,
+					},
+				},
+			},
+		},
+	}
+	a.State.Threads = []*state.Thread{th}
+	a.State.ThreadID = th.ID
+	a.State.View = "thread"
+
+	tt := ui.NewTester(a.View, 1320, 840)
+	tt.Frame()
+	if !tt.HasText("林渊 · 定妆 v1") || !tt.HasText("苏晚 · 定妆 v1") || !tt.HasText("场景 · 雨夜大厅") || !tt.HasText("在 Finder 中打开图片目录") {
+		t.Fatalf("expected inline character turnaround & scene gallery in chat thread, texts=%v", tt.Texts())
+	}
+	// Clicking any thumbnail opens Omni's native lightbox image preview modal
+	if err := tt.Click("放大预览 林渊 · 定妆 v1"); err != nil {
+		t.Fatalf("click thumbnail failed: %v", err)
+	}
+	tt.Frame()
+	if a.State.Modal != state.ModalImagePreview || len(a.State.ImagePreviewList) != 3 {
+		t.Fatalf("expected ModalImagePreview with 3 images, got modal=%v len=%d", a.State.Modal, len(a.State.ImagePreviewList))
 	}
 }

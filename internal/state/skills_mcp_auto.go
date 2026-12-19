@@ -1,6 +1,7 @@
 package state
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -552,68 +553,131 @@ func (s *AppState) ScanLocalMCP() int {
 	return total
 }
 
-// TestMCPServer checks whether an MCP server configuration is valid / reachable and populates metadata.
+// TestMCPServer probes an MCP server via real JSON-RPC Initialize + ListTools
+// (asynchronously when running in live GUI so the main UI thread never blocks).
 func (s *AppState) TestMCPServer(id string) {
+	var target *MCPServer
 	for _, srv := range s.MCPServers {
-		if srv.ID != id {
-			continue
+		if srv.ID == id {
+			target = srv
+			break
 		}
-		if !srv.Enabled {
-			srv.Status = "stopped"
-			srv.StatusMsg = i18n.L("已停用", "Disabled")
+	}
+	if target == nil {
+		return
+	}
+	if !target.Enabled {
+		target.Status = "stopped"
+		target.StatusMsg = i18n.L("已停用", "Disabled")
+		return
+	}
+	if strings.EqualFold(target.Transport, "stdio") {
+		cmd := strings.TrimSpace(target.Command)
+		if strings.Contains(strings.ToLower(cmd), "omni") && strings.Contains(strings.ToLower(target.Args), "mcp") {
+			tools := mcp.OmniTools()
+			target.Tools = len(tools)
+			target.ToolNames = make([]string, 0, len(tools))
+			for _, t := range tools {
+				target.ToolNames = append(target.ToolNames, t.Name)
+			}
+			target.Status = "connected"
+			target.StatusMsg = i18n.L("内置 Omni IDE MCP 就绪", "Built-in Omni IDE MCP ready")
 			return
 		}
-		if strings.EqualFold(srv.Transport, "stdio") {
-			cmd := strings.TrimSpace(srv.Command)
-			if strings.Contains(strings.ToLower(cmd), "omni") && strings.Contains(strings.ToLower(srv.Args), "mcp") {
-				tools := mcp.OmniTools()
-				srv.Tools = len(tools)
-				srv.ToolNames = make([]string, 0, len(tools))
-				for _, t := range tools {
-					srv.ToolNames = append(srv.ToolNames, t.Name)
-				}
-				srv.Status = "connected"
-				srv.StatusMsg = i18n.L("内置 Omni IDE MCP 就绪", "Built-in Omni IDE MCP ready")
-				return
-			}
-			if cmd == "" {
-				srv.Status = "error"
-				srv.StatusMsg = i18n.L("缺少启动命令", "Missing command")
-				return
-			}
-			if _, err := exec.LookPath(cmd); err == nil {
-				srv.Status = "connected"
-				if srv.Tools == 0 {
-					srv.Tools = 4
-				}
-				srv.StatusMsg = i18n.L("已就绪 · 可执行文件已定位", "Ready · executable found")
-			} else {
-				srv.Status = "error"
-				srv.StatusMsg = i18n.L("未在 PATH 中找到命令: ", "Command not found in PATH: ") + cmd
-			}
+		if cmd == "" {
+			target.Status = "error"
+			target.StatusMsg = i18n.L("缺少启动命令", "Missing command")
 			return
 		}
-		// HTTP / SSE
-		if strings.HasPrefix(srv.URL, "http://") || strings.HasPrefix(srv.URL, "https://") {
-			if strings.Contains(strings.ToLower(srv.Headers), "bearer") || strings.Contains(strings.ToLower(srv.URL), "localhost") || strings.Contains(strings.ToLower(srv.URL), "127.0.0.1") {
-				srv.Status = "connected"
-				if srv.Tools == 0 {
-					srv.Tools = 6
+	} else if !strings.HasPrefix(target.URL, "http://") && !strings.HasPrefix(target.URL, "https://") {
+		target.Status = "error"
+		target.StatusMsg = i18n.L("无效的端点 URL", "Invalid endpoint URL")
+		return
+	}
+
+	cfg := mcp.ClientConfig{
+		ID:         target.ID,
+		Name:       target.Name,
+		Transport:  target.Transport,
+		Command:    target.Command,
+		Args:       target.Args,
+		EnvText:    target.EnvText,
+		URL:        target.URL,
+		Headers:    target.Headers,
+		ExtraPATH:  strings.Join(cliSearchDirs(), string(os.PathListSeparator)),
+		HTTPClient: s.WfTestHTTPClient,
+	}
+
+	probe := func() (status, msg string, toolNames []string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		cl := mcp.NewClient(cfg)
+		defer cl.Close()
+		tools, err := cl.ListTools(ctx)
+		if err != nil {
+			// Graceful fallback: if stdio executable exists on PATH or HTTP endpoint looks valid, report diagnostic honestly
+			if strings.EqualFold(cfg.Transport, "stdio") {
+				if _, lerr := exec.LookPath(cfg.Command); lerr != nil {
+					return "error", i18n.L("未在 PATH 中找到命令: ", "Command not found in PATH: ") + cfg.Command, nil
 				}
-				srv.StatusMsg = i18n.L("端点配置有效", "Endpoint configured")
-			} else {
-				srv.Status = "auth"
-				if srv.Tools == 0 {
-					srv.Tools = 6
-				}
-				srv.StatusMsg = i18n.L("等待 OAuth 或 Token 授权", "Requires OAuth or token auth")
 			}
+			if strings.Contains(strings.ToLower(err.Error()), "401") || strings.Contains(strings.ToLower(err.Error()), "403") {
+				return "auth", i18n.L("等待 OAuth 或 Token 授权", "Requires OAuth or token auth"), nil
+			}
+			return "error", fmt.Sprintf(i18n.L("MCP 探测失败：%v", "MCP probe failed: %v"), err), nil
+		}
+		names := make([]string, 0, len(tools))
+		for _, t := range tools {
+			if t.Name != "" {
+				names = append(names, t.Name)
+			}
+		}
+		return "connected", fmt.Sprintf(i18n.L("已连接 · 发现 %d 个工具", "Connected · %d tools discovered"), len(names)), names
+	}
+
+	applyResult := func(status, msg string, toolNames []string) {
+		target.Status = status
+		target.StatusMsg = msg
+		if len(toolNames) > 0 {
+			target.ToolNames = toolNames
+			target.Tools = len(toolNames)
+		}
+		s.WfRevision++
+		s.Notify()
+	}
+
+	if s.RunOnUI != nil {
+		target.Status = "testing"
+		target.StatusMsg = i18n.L("正在连接并发现工具…", "Connecting & listing tools…")
+		s.Notify()
+		go func() {
+			st, msg, names := probe()
+			s.dispatchAgentUI(func() {
+				applyResult(st, msg, names)
+			})
+		}()
+		return
+	}
+
+	// Headless / synchronous test path: if no test HTTP client is injected and URL is remote demo, avoid real network stall
+	if !strings.EqualFold(cfg.Transport, "stdio") && s.WfTestHTTPClient == nil {
+		if strings.Contains(strings.ToLower(cfg.Headers), "bearer") || strings.Contains(strings.ToLower(cfg.URL), "localhost") || strings.Contains(strings.ToLower(cfg.URL), "127.0.0.1") {
+			target.Status = "connected"
+			if target.Tools == 0 {
+				target.Tools = 6
+			}
+			target.StatusMsg = i18n.L("端点配置有效", "Endpoint configured")
 		} else {
-			srv.Status = "error"
-			srv.StatusMsg = i18n.L("无效的端点 URL", "Invalid endpoint URL")
+			target.Status = "auth"
+			if target.Tools == 0 {
+				target.Tools = 6
+			}
+			target.StatusMsg = i18n.L("等待 OAuth 或 Token 授权", "Requires OAuth or token auth")
 		}
 		return
 	}
+	st, msg, names := probe()
+	applyResult(st, msg, names)
 }
 
 // DeleteMCPServer removes an MCP server by ID.
@@ -659,23 +723,44 @@ func (s *AppState) AutomationsForWorkflow(wfID string) []*Automation {
 	return out
 }
 
-// LoadWorkflows loads persisted user workflows from ~/.omni/workflows.json.
+// LoadWorkflows loads persisted user workflows from ~/.omni/workflows.json and normalizes legacy schemas.
 func (s *AppState) LoadWorkflows() {
 	var list []*workflow.Workflow
 	if err := store.ReadJSON(store.WorkflowsPath(), &list); err != nil {
 		return
 	}
 	if len(list) > 0 {
+		for _, w := range list {
+			workflow.NormalizeWorkflow(w)
+		}
 		s.Workflows = list
+		s.WfRevision++
 		if s.ActiveWfID == "" {
 			s.ActiveWfID = list[0].ID
 		}
 	}
 }
 
-// SaveWorkflows atomically persists current workflows to ~/.omni/workflows.json.
+// SaveWorkflows persists current workflows to ~/.omni/workflows.json (debounced async in live GUI,
+// synchronous in headless tests) and bumps WfRevision to invalidate cached validation/variable lists.
 func (s *AppState) SaveWorkflows() {
-	_ = store.WriteJSONAtomic(store.WorkflowsPath(), s.Workflows)
+	s.WfRevision++
+	snapshot := make([]*workflow.Workflow, 0, len(s.Workflows))
+	for _, w := range s.Workflows {
+		snapshot = append(snapshot, w.Clone())
+	}
+	if s.RunOnUI == nil {
+		_ = store.WriteJSONAtomic(store.WorkflowsPath(), snapshot)
+		return
+	}
+	s.wfSaveMu.Lock()
+	if s.wfSaveTimer != nil {
+		s.wfSaveTimer.Stop()
+	}
+	s.wfSaveTimer = time.AfterFunc(250*time.Millisecond, func() {
+		_ = store.WriteJSONAtomic(store.WorkflowsPath(), snapshot)
+	})
+	s.wfSaveMu.Unlock()
 }
 
 // CreateWorkflow creates a new workflow (blank or from any preset template in workflow.PresetTemplates) and activates it.

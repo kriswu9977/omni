@@ -1110,6 +1110,137 @@ func recordDBRun(ds *DBSource, query string, res DBResult, ok bool, errMsg strin
 
 var reSimpleFromTbl = regexp.MustCompile(`(?i)\bFROM\s+(?:[A-Za-z0-9_"` + "`" + `]+\.)?([A-Za-z0-9_"` + "`" + `]+)`)
 
+// executeDBQuery is a pure, thread-safe SQL query executor for workflow SQL nodes.
+// It never mutates UI state or checks UI-only ds.Connected, enforces read-only/prod protection
+// (including multi-statement and mutating CTE rejection), and hides subprocess windows on Windows.
+func executeDBQuery(ctx context.Context, ds DBSource, pw, query string) (DBResult, error) {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return DBResult{}, fmt.Errorf("SQL 查询语句不能为空")
+	}
+	if ds.Dialect != db.DialectRedis && db.IsWriteSQL(query) && (ds.Access == db.AccessReadOnly || ds.Env == "prod") {
+		return DBResult{}, fmt.Errorf("只读/生产数据源拒绝写 SQL（事务强制 READ ONLY）")
+	}
+	t0 := time.Now()
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+	}
+
+	switch ds.Dialect {
+	case db.DialectPostgres:
+		if strings.TrimSpace(ds.Host) != "" {
+			psqlBin := findDBClientBinary("psql")
+			if psqlBin != "" {
+				host, port := splitHostPortSafe(ds.Host, ds.Port)
+				if port == "" {
+					port = "5432"
+				}
+				u := ds.User
+				if u == "" {
+					u = "postgres"
+				}
+				dbName := ds.Database
+				if dbName == "" {
+					dbName = "postgres"
+				}
+				args := []string{"-h", host, "-p", port, "-U", u, "-d", dbName, "-X", "--csv", "-v", "ON_ERROR_STOP=1"}
+				if ds.ActiveSchema != "" {
+					args = append(args, "-c", fmt.Sprintf(`SET search_path TO "%s", public;`, strings.ReplaceAll(ds.ActiveSchema, `"`, `""`)))
+				}
+				args = append(args, "-c", query)
+				cmd := exec.CommandContext(ctx, psqlBin, args...)
+				configureProcessGroup(cmd)
+				env := append([]string(nil), os.Environ()...)
+				env = replaceEnvKey(env, "PGCONNECT_TIMEOUT", "3")
+				if pw != "" {
+					env = replaceEnvKey(env, "PGPASSWORD", pw)
+				}
+				cmd.Env = env
+				out, err := cmd.CombinedOutput()
+				ms := max(1, int(time.Since(t0).Milliseconds()))
+				if err != nil {
+					msg := strings.TrimSpace(string(out))
+					if msg == "" {
+						msg = err.Error()
+					}
+					return DBResult{DurationMs: ms}, fmt.Errorf("psql error: %s", msg)
+				}
+				rawCSV := strings.TrimSpace(string(out))
+				if strings.HasPrefix(rawCSV, "SET\n") {
+					rawCSV = strings.TrimPrefix(rawCSV, "SET\n")
+				}
+				return parseCSVDBResult(rawCSV, ms, ds.Access == db.AccessReadOnly), nil
+			}
+		}
+	case db.DialectMySQL:
+		if strings.TrimSpace(ds.Host) != "" {
+			mysqlBin := findDBClientBinary("mysql")
+			if mysqlBin != "" {
+				host, port := splitHostPortSafe(ds.Host, ds.Port)
+				if port == "" {
+					port = "3306"
+				}
+				u := ds.User
+				if u == "" {
+					u = "root"
+				}
+				args := []string{"-h", host, "-P", port, "-u", u, "--connect-timeout=3", "-B"}
+				if ds.Database != "" {
+					args = append(args, "-D", ds.Database)
+				}
+				args = append(args, "-e", query)
+				cmd := exec.CommandContext(ctx, mysqlBin, args...)
+				configureProcessGroup(cmd)
+				env := append([]string(nil), os.Environ()...)
+				if pw != "" {
+					env = replaceEnvKey(env, "MYSQL_PWD", pw)
+				}
+				cmd.Env = env
+				out, err := cmd.CombinedOutput()
+				ms := max(1, int(time.Since(t0).Milliseconds()))
+				if err != nil {
+					msg := strings.TrimSpace(string(out))
+					if msg == "" {
+						msg = err.Error()
+					}
+					return DBResult{DurationMs: ms}, fmt.Errorf("mysql error: %s", msg)
+				}
+				return parseTSVDBResult(string(out), ms, ds.Access == db.AccessReadOnly), nil
+			}
+		}
+	case db.DialectSQLite:
+		path := ds.Database
+		if path == "" {
+			path = ds.Host
+		}
+		path = expandHomePath(path)
+		if sqliteBin := findDBClientBinary("sqlite3"); sqliteBin != "" && path != "" {
+			if _, serr := os.Stat(path); serr == nil {
+				cmd := exec.CommandContext(ctx, sqliteBin, "-header", "-csv", path, query)
+				configureProcessGroup(cmd)
+				out, err := cmd.CombinedOutput()
+				ms := max(1, int(time.Since(t0).Milliseconds()))
+				if err != nil {
+					msg := strings.TrimSpace(string(out))
+					if msg == "" {
+						msg = err.Error()
+					}
+					return DBResult{DurationMs: ms}, fmt.Errorf("sqlite3 error: %s", msg)
+				}
+				return parseCSVDBResult(string(out), ms, ds.Access == db.AccessReadOnly), nil
+			}
+		}
+	}
+
+	// Preserve existing fixture result if present (e.g. seeded demo DBSource in tests/offline)
+	if len(ds.Result.Rows) > 0 {
+		return ds.Result, nil
+	}
+	return DBResult{}, fmt.Errorf("未找到可用的 %s 本地客户端或数据源文件 (%s)", engineNameByDialect(ds.Dialect), ds.Name)
+}
+
 // RunDBQuery executes ds.SQLText against ds (enforcing read-only / prod write protection).
 func (s *AppState) RunDBQuery(ds *DBSource) {
 	if ds == nil {

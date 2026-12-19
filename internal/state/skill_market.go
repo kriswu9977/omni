@@ -370,6 +370,115 @@ func builtinMarketSkills() []*MarketSkill {
 2. 断言响应 JSON 字段结构、数据类型、分页元数据与错误码规范。
 3. 支持在本地测试服务或独立沙箱中一键重复执行并自动清理测试数据。`,
 		},
+		// AI Short Drama & Self-Operated E-Commerce Built-in Skills
+		{
+			ID:         "omni-official/short-drama-scriptwriter",
+			Slug:       "short-drama-scriptwriter",
+			Name:       "short-drama-scriptwriter",
+			Desc:       "竖屏爆款短剧编剧规范：设计黄金 3 秒强钩子、30 秒一次情绪反转、每集结尾强卡点与人物口癖一致性。",
+			Category:   "短剧制作",
+			Author:     "Omni Studio",
+			Version:    "1.0.0",
+			MarketID:   "omni-official",
+			MarketName: "Omni 官方市场",
+			Icon:       "clapperboard",
+			Tags:       []string{"短剧", "编剧", "竖屏钩子"},
+			Downloads:  "12.9k",
+			Instructions: `# Short Drama Scriptwriter
+
+编写 9:16 竖屏短剧单集剧本与分镜台词时遵循以下硬指标：
+
+1. **黄金 3 秒钩子**：Shot 1 必须直接进入冲突现场或悬念特写，禁用长段旁白铺垫。
+2. **节奏密度**：每 15~25 秒出现一次冲突升级或反转，单句台词不超过 18 个汉字，口语化、有情绪张力。
+3. **跨集连贯**：读取前集记忆文件（memory.json），保持角色性格、关系、伤痕/道具状态与未解悬念严格延续。
+4. **集末卡点（Cliffhanger）**：最后一镜停在危机爆发或秘密揭晓前半秒，配合字幕悬念引导追更。`,
+		},
+		{
+			ID:         "omni-official/character-consistency-art",
+			Slug:       "character-consistency-art",
+			Name:       "character-consistency-art",
+			Desc:       "AI 短剧角色一致性美术手册：规范人物五官锚点词、服装主色、三视图定妆提示词、光影风格与跨镜头参考图绑定。",
+			Category:   "短剧制作",
+			Author:     "Omni Studio",
+			Version:    "1.0.0",
+			MarketID:   "omni-official",
+			MarketName: "Omni 官方市场",
+			Icon:       "palette",
+			Tags:       []string{"人物定妆", "角色一致性", "美术设定"},
+			Downloads:  "11.4k",
+			Instructions: `# Character Consistency Art
+
+设计短剧角色卡与分镜绘画提示词时必须锁定以下锚点：
+
+1. **视觉锚点三要素**：每名主角固定写出精确发型/发色、面部特征、核心服装款式与主色调（至少 15 个英文特征词），所有分镜禁止随意更换造型。
+2. **三视图定妆（Character Sheet）**：优先生成正面/侧面/背面 + 表情参考图（` + "`turnaround sheet, neutral studio background`" + `），确认锁定后再进入分镜批量生图。
+3. **显式绑定 ID**：每个分镜必须写明 ` + "`character_ids`" + `、` + "`scene_id`" + `、` + "`speaker_id`" + ` 与 ` + "`emotion`" + `，便于生图节点自动注入参考图与音色映射。`,
+		},
+		{
+			ID:         "omni-official/ffmpeg-jianying-editing",
+			Slug:       "ffmpeg-jianying-editing",
+			Name:       "ffmpeg-jianying-editing",
+			Desc:       "FFmpeg 自动化剪辑与剪映草稿规范：统一 1080×1920 竖屏规格、响度均衡、动态花字字幕与剪映草稿二次精修导出。",
+			Category:   "短剧制作",
+			Author:     "Omni Studio",
+			Version:    "1.0.0",
+			MarketID:   "omni-official",
+			MarketName: "Omni 官方市场",
+			Icon:       "film",
+			Tags:       []string{"FFmpeg", "剪映草稿", "花字字幕"},
+			Downloads:  "9.6k",
+			Instructions: `# FFmpeg & Jianying Editing
+
+执行短剧或带货短视频合成剪辑时遵循：
+
+1. **统一母版规格**：1080×1920 (9:16)、30fps、H.264 ` + "`yuv420p`" + ` + AAC 48kHz，确保抖音/快手/红果/小红书零二次转码黑边。
+2. **字幕安全区**：竖屏底部预留 220px 以上给平台标题栏与互动区，右侧预留 140px 给点赞头像区；高潮句使用放大高亮花字（ASS 样式）。
+3. **可逆精修导出**：同步输出剪映标准草稿（` + "`draft_content.json`" + ` + ` + "`draft_meta_info.json`" + `），视频轨、配音轨与字幕轨分轨独立，方便人工微调。`,
+		},
+		{
+			ID:         "omni-official/ecom-listing-seo",
+			Slug:       "ecom-listing-seo",
+			Name:       "ecom-listing-seo",
+			Desc:       "多平台电商商品标题 SEO、SKU 卖点提炼与详情页转化结构规范（覆盖抖店、小红书、淘宝、拼多多与独立站）。",
+			Category:   "电商运营",
+			Author:     "Omni Commerce",
+			Version:    "1.0.0",
+			MarketID:   "omni-official",
+			MarketName: "Omni 官方市场",
+			Icon:       "shopping-bag",
+			Tags:       []string{"电商上架", "SEO 标题", "卖点详情页"},
+			Downloads:  "13.2k",
+			Instructions: `# E-Commerce Listing SEO
+
+为自运营店铺撰写商品标题、主图卖点与详情页文案时遵循：
+
+1. **平台差异化标题**：
+   - 抖店/淘宝（≤60 字节）：核心品类词 + 场景词 + 材质/功效词 + 人群词。
+   - 小红书（种草风）：情绪痛点 + 实测场景 + 轻巧标签，忌硬广堆砌。
+2. **首图 3 秒决策**：第 1 张主图突出单一核心卖点与视觉对比，第 2~5 张覆盖使用场景、细节实拍、尺寸参数与售后保障。
+3. **合规前置**：所有标题、详情页与短视频口播发布前必须调用 ` + "`check_ad_compliance`" + ` 扫描广告法极限词与违规功效宣称。`,
+		},
+		{
+			ID:         "omni-official/ecom-ad-compliance",
+			Slug:       "ecom-ad-compliance",
+			Name:       "ecom-ad-compliance",
+			Desc:       "中国广告法与电商/千川/聚光平台风控合规指南：拦截极限词、医疗功效宣称、价格欺诈与异常调价/退款操作。",
+			Category:   "电商运营",
+			Author:     "Omni Commerce",
+			Version:    "1.0.0",
+			MarketID:   "omni-official",
+			MarketName: "Omni 官方市场",
+			Icon:       "shield-check",
+			Tags:       []string{"广告法合规", "价格风控", "电商审核"},
+			Downloads:  "10.8k",
+			Instructions: `# E-Commerce Ad & Ops Compliance
+
+执行电商上架、改价、投流与售后操作时必须遵守红线：
+
+1. **文案违禁词清零**：严禁“最、第一、国家级、绝对、根治、100%有效”等极限词与未经许可的医疗疗效宣称，命中即给出合规替代表述。
+2. **资金与价格审批**：单次降价幅度 > 10%、单笔自动退款 > ¥50、单日投放预算 > ¥500 必须暂停进入人工审批，禁止绕过策略网关。
+3. **账号风控与人工接管**：同一平台多店必须使用独立持久化浏览器 Profile 与独立代理；遇到登录失效、滑块验证码或短信校验立即暂停等待人工接管，严禁尝试自动破解验证码。`,
+		},
 	}
 }
 

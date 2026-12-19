@@ -603,7 +603,8 @@ func ThreadView(c *ui.Context, p theme.Palette, s *state.AppState, agentW float3
 									}
 
 									// Claude warm breathing spark + live focus/stage + elapsed timer while running
-									if isRunningMsg {
+									// (suppressed while an interactive workflow input card is actively waiting below)
+									if isRunningMsg && s.PendingWorkflowGateForThread(th.ID) == nil {
 										c.After(360 * time.Millisecond)
 										stage := strings.TrimSpace(th.RunningFocus)
 										hasExplicitFocus := stage != ""
@@ -697,6 +698,10 @@ func ThreadView(c *ui.Context, p theme.Palette, s *state.AppState, agentW float3
 									}
 								})
 							}
+						}
+						// Claude-style in-thread interactive workflow input / confirmation card
+						if wfGate := s.PendingWorkflowGateForThread(th.ID); wfGate != nil {
+							renderWorkflowPendingGateCard(c, p, s, th, wfGate)
 						}
 					})
 				})
@@ -981,6 +986,18 @@ func renderBlock(c *ui.Context, p theme.Palette, s *state.AppState, th *state.Th
 			})
 			if hdr.Clicked() {
 				blk.Expanded = !blk.Expanded
+			}
+
+			// Inline visual gallery for image-producing steps (cast turnaround sheets, scene concepts, keyframes):
+			// shown directly in the chat stream even when text logs are collapsed!
+			if len(blk.MediaImages) > 0 {
+				ui.Box(c).FillWidth().Padding(8, 12, 8, 12).BorderWidth(1, 0, 0, 0).BorderColor(p.Line).Background(p.BgCard).Children(func() {
+					folder := blk.FolderPath
+					if folder == "" {
+						folder = filepath.Dir(blk.MediaImages[0].ImagePath)
+					}
+					renderInlineMediaGallery(c, p, s, blk.ItemID, blk.MediaImages, folder, 8)
+				})
 			}
 
 			if blk.Expanded {
@@ -1710,17 +1727,25 @@ func Composer(c *ui.Context, p theme.Palette, s *state.AppState, isNew bool, age
 		ui.Column(c).FillWidth().MaxWidth(740).Children(func() {
 			activeTh := s.ActiveThread()
 			isBusy := !isNew && activeTh != nil && s.IsThreadBusy(activeTh)
+			var wfGate *state.WfPendingHumanGate
+			if !isNew && activeTh != nil {
+				wfGate = s.PendingWorkflowGateForThread(activeTh.ID)
+			}
 
 			// On active thread (bottom-pinned), render slash/@/# popup, queued follow-up stack, or suggestions ABOVE composer.
 			if !isNew {
 				renderSuggestBar(c, p, s, cardInnerW, false)
 				renderQueuedPromptsTray(c, p, s, activeTh, compact)
-				renderThreadSuggestionsBar(c, p, s, activeTh)
+				if wfGate == nil {
+					renderThreadSuggestionsBar(c, p, s, activeTh)
+				}
 			}
 
-			// Accent-tinted border when a non-default mode (Plan / Ask / Read-only / Full) is active
+			// Accent-tinted border when waiting for workflow input or when a non-default mode is active
 			cardBorder := p.Line2
-			if s.PlanMode {
+			if wfGate != nil {
+				cardBorder = p.Orange.Alpha(0.65)
+			} else if s.PlanMode {
 				cardBorder = p.Purple.Alpha(0.6)
 			} else if s.ActivePerm == policy.AskMode {
 				cardBorder = p.Yellow.Alpha(0.5)
@@ -1760,6 +1785,22 @@ func Composer(c *ui.Context, p theme.Palette, s *state.AppState, isNew bool, age
 				}
 			}
 			cmpCard.Children(func() {
+				// Interactive Workflow Waiting Banner Strip (Claude-style direct reply prompt)
+				if wfGate != nil {
+					c.Key("cmp-wf-wait-strip")
+					gIcon, gTitle, _ := wfGateMeta(wfGate.HumanKind)
+					ui.Row(c).FillWidth().Padding(4, 8).Radius(8).Background(p.Orange.Alpha(0.14)).
+						Border(1, p.Orange.Alpha(0.35)).AlignItems(ui.Center).Gap(6).Children(func() {
+						widgets.Icon(c, gIcon, 13, p.Orange)
+						ui.Text(c, fmt.Sprintf("%s · %s", gTitle, wfGate.Label)).FontSize(11.5).FontWeight(600).TextColor(p.Orange).SingleLine().Ellipsis("…").Shrink(0)
+						if !ultraCompact {
+							ui.Text(c, i18n.L("· 输入内容按 Enter 发送并继续执行", "· Type and press Enter to continue workflow")).FontSize(11).TextColor(p.Tx2).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+						} else {
+							ui.Spacer(c)
+						}
+					})
+				}
+
 				// Active Mode Banner Strip (Claude Code / Codex style) when Plan or non-default permission mode is active
 				if s.PlanMode || s.ActivePerm != policy.Auto {
 					c.Key("cmp-mode-strip")
@@ -1826,7 +1867,10 @@ func Composer(c *ui.Context, p theme.Palette, s *state.AppState, isNew bool, age
 				// Multi-line auto-growing TextArea with stable key so focus is NEVER dropped while typing / @ #
 				ph := i18n.L("继续追问… @ 文件 · # 资源 · ⌘V 粘贴图片 · / 命令", "Follow up… @ files · # IDE · ⌘V paste image · / commands")
 				minLines := 1
-				if isNew {
+				if wfGate != nil {
+					minLines = 2
+					ph = wfGateComposerPlaceholder(wfGate)
+				} else if isNew {
 					minLines = 2
 					ph = i18n.L("描述任务… @ 引用文件 · ⌘V 粘贴图片 · / 命令与切换模式", "Describe a task… @ files · ⌘V paste image · / commands & modes")
 				} else if isBusy {
@@ -2096,10 +2140,40 @@ func Composer(c *ui.Context, p theme.Palette, s *state.AppState, isNew bool, age
 					renderVoiceButtons(c, p, s)
 
 					// Claude-style action buttons:
+					// - While waiting for workflow user input: shows Stop + prominent Reply/Continue Send button!
 					// - While busy: shows refined Stop button, AND when user types follow-up text also shows Queue Send button!
 					// - While idle: shows clean circular Send button.
 					hasDraft := strings.TrimSpace(s.DraftText) != "" || hasDraftImage(s.DraftCtx)
-					if isBusy {
+					if wfGate != nil {
+						stopBg := p.Red.Alpha(0.16)
+						stopBtn := ui.ButtonBase(c).Size(28, 28).Radius(14).Background(stopBg).Border(1, p.Red.Alpha(0.45)).
+							Center().Margin(0, 0, 0, 2).Shrink(0).Cursor(ui.CursorPointer).Label(i18n.L("取消工作流", "Cancel Workflow"))
+						if stopBtn.Hovered() {
+							stopBtn.Background(p.Red.Alpha(0.28))
+						}
+						stopBtn.Children(func() {
+							widgets.Icon(c, "square", 11, p.Red)
+						})
+						widgets.AttachTooltip(c, p, stopBtn, i18n.L("取消当前工作流执行", "Cancel current workflow run"))
+						if stopBtn.Clicked() {
+							s.SubmitWorkflowGateReply(wfGate.RunID, wfGate.NodeID, "", false, false, true)
+							c.Invalidate()
+						}
+						sendBg := p.Orange
+						if !hasDraft {
+							sendBg = p.Orange.Alpha(0.55)
+						}
+						replyBtn := ui.ButtonBase(c).Size(28, 28).Radius(14).Background(sendBg).
+							Center().Margin(0, 0, 0, 2).Shrink(0).Cursor(ui.CursorPointer).Label(i18n.L("发送并继续工作流", "Reply & Continue Workflow"))
+						replyBtn.Children(func() {
+							widgets.Icon(c, "arrow-up", 15, p.Bg)
+						})
+						widgets.AttachTooltip(c, p, replyBtn, i18n.L("发送输入并继续执行工作流 (Enter)", "Send reply and continue workflow (Enter)"))
+						if replyBtn.Clicked() {
+							s.SubmitComposer(s.DraftText)
+							c.Invalidate()
+						}
+					} else if isBusy {
 						stopBg := p.Red.Alpha(0.16)
 						stopBtn := ui.ButtonBase(c).Size(28, 28).Radius(14).Background(stopBg).Border(1, p.Red.Alpha(0.45)).
 							Center().Margin(0, 0, 0, 2).Shrink(0).Cursor(ui.CursorPointer).Label(i18n.L("停止生成", "Stop Generation"))

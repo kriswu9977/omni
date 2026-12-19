@@ -1,8 +1,9 @@
 package state
 
 import (
-	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,6 +17,7 @@ import (
 	"omni/internal/agent"
 	"omni/internal/computeruse"
 	"omni/internal/i18n"
+	"omni/internal/mcp"
 	"omni/internal/media"
 	"omni/internal/policy"
 	"omni/internal/store"
@@ -40,36 +42,45 @@ type WorkflowNodeArtifact struct {
 
 // WorkflowRunOptions configures an execution of a visual Workflow DAG.
 type WorkflowRunOptions struct {
-	Thread         *Thread
-	MsgID          string
-	ProjectID      string
-	WorkspaceID    workspace.ID
-	ProviderID     string
-	Model          string
-	PromptOverride string
-	TriggerSource  string // "canvas" | "manual" | "cron"
-	Async          bool
-	OnFinished     func(res WorkflowRunResult)
+	Thread           *Thread
+	MsgID            string
+	ProjectID        string
+	WorkspaceID      workspace.ID
+	ProviderID       string
+	Model            string
+	PromptOverride   string
+	InitialInputs    map[string]any
+	PreSeedScope     *workflow.EvalScope
+	ResumeFrom       *workflow.Checkpoint
+	InteractiveHuman bool
+	OpenThread       bool
+	TriggerSource    string // "canvas" | "manual" | "cron" | "chat" | "single_node" | "subworkflow"
+	Async            bool
+	SubDepth         int
+	OnSnapshot       func(workflow.NodeRunSnapshot)
+	OnFinished       func(res WorkflowRunResult)
 }
 
 // WorkflowRunResult holds complete metadata and on-disk artifact paths for a workflow run.
 type WorkflowRunResult struct {
-	OK            bool
-	Err           error
-	DurationMs    int64
-	OutputDir     string
-	DisplayDir    string
-	ReportPath    string
-	DisplayReport string
-	VideoPath     string
-	CoverPath     string
-	VideoMeta     string
-	ThreadID      string
-	NodeCount     int
-	NodeFiles     []WorkflowNodeArtifact
-	EditedFiles   []ChangeFileRef
-	SummaryText   string
-	MarkdownBody  string
+	OK               bool
+	Err              error
+	DurationMs       int64
+	OutputDir        string
+	DisplayDir       string
+	ReportPath       string
+	DisplayReport    string
+	CheckpointPath   string
+	VideoPath        string
+	CoverPath        string
+	JianyingDraftDir string
+	VideoMeta        string
+	ThreadID         string
+	NodeCount        int
+	NodeFiles        []WorkflowNodeArtifact
+	EditedFiles      []ChangeFileRef
+	SummaryText      string
+	MarkdownBody     string
 }
 
 // StopWorkflow cancels an actively running Workflow DAG execution if any.
@@ -180,6 +191,32 @@ func (s *AppState) OpenArtifactFile(rawPath string, line int) {
 	s.Toast("warn", i18n.L("未找到文件：", "File not found: ")+rawPath)
 }
 
+// StartWorkflowInteractive launches wf in Claude-style conversational mode: validates blocking
+// errors, switches immediately to the execution thread, and pauses in-thread whenever a start
+// trigger or mid-flow human/user_input node requires user input or confirmation.
+func (s *AppState) StartWorkflowInteractive(wf *workflow.Workflow, promptOverride string, initialInputs map[string]any, source string) WorkflowRunResult {
+	if wf == nil {
+		return WorkflowRunResult{Err: fmt.Errorf("workflow is nil")}
+	}
+	issues := s.CachedWorkflowValidation(wf)
+	if workflow.HasBlockingErrors(issues) {
+		s.Toast("err", i18n.L("工作流存在阻断性配置错误，请先修复标红节点", "Workflow has blocking validation errors; fix red nodes first"))
+		return WorkflowRunResult{Err: fmt.Errorf("workflow has blocking validation errors")}
+	}
+	return s.RunWorkflowWithOptions(wf, WorkflowRunOptions{
+		ProjectID:        s.ProjectID,
+		WorkspaceID:      s.Win.Workspace,
+		ProviderID:       s.ActiveProv,
+		Model:            s.ActiveModel,
+		PromptOverride:   strings.TrimSpace(promptOverride),
+		InitialInputs:    initialInputs,
+		InteractiveHuman: true,
+		OpenThread:       true,
+		TriggerSource:    firstNonEmpty(source, "canvas"),
+		Async:            true,
+	})
+}
+
 // RunWorkflow executes wf topologically, creating a linked run thread if launched from the canvas,
 // persisting per-node outputs & SUMMARY.md to disk, and streaming live progress into the UI.
 func (s *AppState) RunWorkflow(wf *workflow.Workflow) error {
@@ -187,12 +224,13 @@ func (s *AppState) RunWorkflow(wf *workflow.Workflow) error {
 		return fmt.Errorf("workflow is nil")
 	}
 	res := s.RunWorkflowWithOptions(wf, WorkflowRunOptions{
-		ProjectID:     s.ProjectID,
-		WorkspaceID:   s.Win.Workspace,
-		ProviderID:    s.ActiveProv,
-		Model:         s.ActiveModel,
-		TriggerSource: "canvas",
-		Async:         s.RunOnUI != nil,
+		ProjectID:        s.ProjectID,
+		WorkspaceID:      s.Win.Workspace,
+		ProviderID:       s.ActiveProv,
+		Model:            s.ActiveModel,
+		InteractiveHuman: s.RunOnUI != nil,
+		TriggerSource:    "canvas",
+		Async:            s.RunOnUI != nil,
 	})
 	return res.Err
 }
@@ -204,12 +242,20 @@ func (s *AppState) RunWorkflowWithOptions(wf *workflow.Workflow, opt WorkflowRun
 		return WorkflowRunResult{Err: fmt.Errorf("workflow is nil")}
 	}
 	startedAt := time.Now()
+	runID := fmt.Sprintf("wfrun_%d", startedAt.UnixNano())
+	isSingleNode := opt.TriggerSource == "single_node" || opt.TriggerSource == "subworkflow"
+	isCanvas := opt.TriggerSource == "canvas"
 
-	// Cancel any previously active workflow execution
-	if s.WfCancel != nil {
+	// Only cancel a previous canvas run when launching a new canvas run (never kill unrelated cron/chat runs).
+	if isCanvas && s.WfCancel != nil {
 		s.WfCancel()
 		s.WfCancel = nil
 	}
+
+	// Capture read-only snapshots of Workflow + AppState catalogs on caller/UI thread before launching goroutine.
+	wfSnap := wf.CloneForRun()
+	workflow.NormalizeWorkflow(wfSnap)
+	cfgSnap := s.captureWorkflowRunSnapshot(wfSnap)
 
 	// Resolve target project, workspace, and disk working directory
 	projID := firstNonEmpty(opt.ProjectID, s.ProjectID)
@@ -251,10 +297,10 @@ func (s *AppState) RunWorkflowWithOptions(wf *workflow.Workflow, opt WorkflowRun
 	modelID := firstNonEmpty(opt.Model, s.ActiveModel)
 	effort := firstNonEmpty(s.ActiveEffort, "高")
 
-	// Ensure a Thread exists when triggered from Canvas (or reuse caller-supplied Thread from Automation)
+	// Ensure a Thread exists when triggered from Canvas / interactive UI (or reuse caller-supplied Thread from Automation)
 	th := opt.Thread
 	msgID := opt.MsgID
-	if th == nil && (opt.TriggerSource == "canvas" || s.RunOnUI != nil || s.AgentDriverFactory != nil) {
+	if !isSingleNode && th == nil && (opt.OpenThread || opt.TriggerSource == "canvas" || s.RunOnUI != nil || s.AgentDriverFactory != nil) {
 		th = &Thread{
 			ID:        fmt.Sprintf("th_wf_%d", startedAt.UnixNano()),
 			Project:   projID,
@@ -278,6 +324,12 @@ func (s *AppState) RunWorkflowWithOptions(wf *workflow.Workflow, opt WorkflowRun
 			Text: fmt.Sprintf("[%s · %s]\n%s", startedAt.Format("2006-01-02 15:04:05"), i18n.L("工作流试运行", "Workflow Run"), brief),
 		})
 		s.Threads = append([]*Thread{th}, s.Threads...)
+		if opt.OpenThread {
+			s.ActiveWfID = wf.ID
+			s.ThreadID = th.ID
+			s.View = "thread"
+			s.ComposerFocus = true
+		}
 	}
 
 	if th != nil {
@@ -299,34 +351,56 @@ func (s *AppState) RunWorkflowWithOptions(wf *workflow.Workflow, opt WorkflowRun
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
-	s.WfCancel = cancel
+	s.WfRunsMu.Lock()
+	if s.WfActiveRuns == nil {
+		s.WfActiveRuns = map[string]context.CancelFunc{}
+	}
+	s.WfActiveRuns[runID] = cancel
+	s.WfRunsMu.Unlock()
+	if !isSingleNode {
+		s.WfCancel = cancel
+	}
 	if th != nil {
 		th.CancelTurn = cancel
 	}
 
-	s.WfLogOpen = true
-	s.WfRunning = true
-	s.WfLastRunDir = absDir
-	s.WfLastReportPath = reportPath
-	s.WfLastVideoPath = ""
-	if th != nil {
-		s.WfLastThreadID = th.ID
-	}
-	ts := startedAt.Format("15:04:05")
-	s.WfLogs = []string{
-		fmt.Sprintf("[%s] 开始按拓扑顺序运行工作流「%s」(%d 个节点)…", ts, wf.Name, len(wf.Nodes)),
-		fmt.Sprintf("[%s] 产物输出目录：%s", ts, displayDir),
-	}
-	for i := range wf.Nodes {
-		wf.Nodes[i].Status = ""
+	if !isSingleNode {
+		s.WfLogOpen = true
+		s.WfRunning = true
+		s.WfLastRunDir = absDir
+		s.WfLastReportPath = reportPath
+		s.WfLastVideoPath = ""
+		s.WfLastDraftDir = ""
+		s.WfLastCheckpointPath = filepath.Join(absDir, "checkpoint.json")
+		s.WfLoopEdgeStatus = map[string]string{}
+		if s.WfNodeSnapshots == nil {
+			s.WfNodeSnapshots = map[string]map[string][]workflow.NodeRunSnapshot{}
+		}
+		s.WfNodeSnapshots[wf.ID] = map[string][]workflow.NodeRunSnapshot{}
+		if th != nil {
+			s.WfLastThreadID = th.ID
+		}
+		ts := startedAt.Format("15:04:05")
+		s.WfLogs = []string{
+			fmt.Sprintf("[%s] 开始按拓扑顺序运行工作流「%s」(%d 个节点)…", ts, wf.Name, len(wf.Nodes)),
+			fmt.Sprintf("[%s] 产物输出目录：%s", ts, displayDir),
+		}
+		for i := range wf.Nodes {
+			wf.Nodes[i].Status = ""
+		}
 	}
 	s.Notify()
 
 	useRealAgents := s.RunOnUI != nil || s.AgentDriverFactory != nil
 
 	execFn := func() WorkflowRunResult {
-		defer cancel()
-		return s.executeWorkflowDAG(runCtx, wf, opt, th, msgID, proj, workDir, absDir, displayDir, reportPath, displayReport, provID, modelID, effort, startedAt, useRealAgents)
+		defer func() {
+			cancel()
+			s.WfRunsMu.Lock()
+			delete(s.WfActiveRuns, runID)
+			s.WfRunsMu.Unlock()
+		}()
+		return s.executeWorkflowDAG(runCtx, runID, wf, wfSnap, cfgSnap, opt, th, msgID, proj, workDir, absDir, displayDir, reportPath, displayReport, provID, modelID, effort, startedAt, useRealAgents)
 	}
 
 	if opt.Async {
@@ -358,7 +432,10 @@ func (s *AppState) RunWorkflowWithOptions(wf *workflow.Workflow, opt WorkflowRun
 
 func (s *AppState) executeWorkflowDAG(
 	ctx context.Context,
+	runID string,
 	wf *workflow.Workflow,
+	wfSnap *workflow.Workflow,
+	cfgSnap wfRunConfigSnapshot,
 	opt WorkflowRunOptions,
 	th *Thread,
 	msgID string,
@@ -368,33 +445,135 @@ func (s *AppState) executeWorkflowDAG(
 	useRealAgents bool,
 ) WorkflowRunResult {
 	var (
-		mu             sync.Mutex
-		nodeSeq        int
-		nodeOutputs    = map[string]string{}
-		nodeOK         = map[string]bool{}
-		nodeMissingEnv = map[string]bool{}
-		nodeArtifacts  = make([]WorkflowNodeArtifact, 0, len(wf.Nodes))
-		editedFiles    []ChangeFileRef
-		inTokTotal     int64
-		outTokTotal    int64
-		finalVideoPath string
-		finalCoverPath string
-		finalVideoMeta string
+		mu              sync.Mutex
+		nodeSeq         int
+		nodeOutputs     = map[string]string{}
+		nodeOK          = map[string]bool{}
+		nodeMissingEnv  = map[string]bool{}
+		nodeArtifacts   = make([]WorkflowNodeArtifact, 0, len(wfSnap.Nodes))
+		editedFiles     []ChangeFileRef
+		inTokTotal      int64
+		outTokTotal     int64
+		finalVideoPath  string
+		finalCoverPath  string
+		finalVideoMeta  string
 		finalDramaTitle string
+		finalDraftDir   string
+		runtimeBrief    = strings.TrimSpace(opt.PromptOverride)
 	)
+	curMsgID := msgID
+	checkpointPath := filepath.Join(absDir, "checkpoint.json")
 
+	evalScope := opt.PreSeedScope
+	if evalScope == nil {
+		evalScope = workflow.NewEvalScope()
+	}
+	mcpPool := mcp.NewClientPool()
+	defer mcpPool.Close()
+
+	hasExplicitMedia := workflowHasExplicitDramaTools(wfSnap)
 	var dramaPipe *media.DramaPipeline
-	if isShortDramaWorkflow(wf) {
+	if isShortDramaWorkflow(wfSnap) {
 		dramaPipe = media.NewDramaPipeline(workDir, absDir, s.resolveImageAPIConfig())
+		dramaPipe.RunStartedAt = startedAt
+		if ep := parseEpisodeNo(opt.InitialInputs["episode_no"]); ep > 0 {
+			dramaPipe.EpisodeNo = ep
+		}
 	}
 	dramaInputs := func() (brief, bible, script, storyboard string) {
 		mu.Lock()
 		defer mu.Unlock()
-		brief = firstNonEmpty(opt.PromptOverride, nodeOutputs["n1"], wf.Desc)
+		brief = firstNonEmpty(runtimeBrief, opt.PromptOverride, nodeOutputs["n1"], wf.Desc)
 		bible = nodeOutputs["n2"]
-		script = nodeOutputs["n3"]
-		storyboard = nodeOutputs["n4"]
+		if hasExplicitMedia {
+			script = firstNonEmpty(nodeOutputs["n6"], nodeOutputs["n3"])
+			storyboard = firstNonEmpty(nodeOutputs["n7"], nodeOutputs["n4"])
+		} else {
+			script = nodeOutputs["n3"]
+			storyboard = nodeOutputs["n4"]
+		}
 		return
+	}
+	dramaInputsFull := func() (seriesID, brief, bible, castDesign, script, storyboard string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if v, ok := opt.InitialInputs["series_id"].(string); ok && strings.TrimSpace(v) != "" {
+			seriesID = strings.TrimSpace(v)
+		}
+		if seriesID == "" {
+			if v, ok := evalScope.ResolvePath("n1.series_id", ""); ok && v != nil {
+				seriesID = strings.TrimSpace(fmt.Sprintf("%v", v))
+			}
+		}
+		if seriesID == "" {
+			seriesID = "series_01"
+		}
+		brief = firstNonEmpty(runtimeBrief, opt.PromptOverride, nodeOutputs["n1"], wf.Desc)
+		bible = nodeOutputs["n2"]
+		if hasExplicitMedia {
+			castDesign = nodeOutputs["n3"]
+			script = firstNonEmpty(nodeOutputs["n6"], nodeOutputs["n3"])
+			storyboard = firstNonEmpty(nodeOutputs["n7"], nodeOutputs["n4"])
+		} else {
+			script = nodeOutputs["n3"]
+			storyboard = nodeOutputs["n4"]
+		}
+		return
+	}
+	hasRevisionLoop := func(nodeID string) bool {
+		for _, e := range wfSnap.Edges {
+			if e.From == nodeID && e.IsLoop() {
+				return true
+			}
+		}
+		return false
+	}
+
+	execEnv := &wfExecEnv{
+		runID:         runID,
+		wf:            wf,
+		wfSnap:        wfSnap,
+		opt:           opt,
+		workDir:       workDir,
+		absDir:        absDir,
+		displayDir:    displayDir,
+		dramaPipe:     dramaPipe,
+		useRealAgents: useRealAgents,
+		subDepth:      opt.SubDepth,
+		evalScope:     evalScope,
+		dramaInputs:   dramaInputsFull,
+		setFinalMedia: func(vPath, cPath, vMeta, dTitle, dDir string) {
+			mu.Lock()
+			if vPath != "" {
+				finalVideoPath = vPath
+			}
+			if cPath != "" {
+				finalCoverPath = cPath
+			}
+			if vMeta != "" {
+				finalVideoMeta = vMeta
+			}
+			if dTitle != "" {
+				finalDramaTitle = dTitle
+			}
+			if dDir != "" {
+				finalDraftDir = dDir
+			}
+			mu.Unlock()
+		},
+		getFinalMedia: func() (string, string, string, string, string) {
+			mu.Lock()
+			defer mu.Unlock()
+			return finalVideoPath, finalCoverPath, finalVideoMeta, finalDramaTitle, finalDraftDir
+		},
+		markMissingEnv: func(nodeID string) {
+			mu.Lock()
+			nodeMissingEnv[nodeID] = true
+			mu.Unlock()
+		},
+		waitHuman: func(hctx context.Context, n workflow.Node, humanKind, detail, ctxText string, previewImgs []string, previewVideo string) (WfHumanDecision, error) {
+			return s.waitForInteractiveGate(hctx, runID, wf.ID, wf.Name, threadIDOf(th), n, humanKind, detail, ctxText, nil, hasRevisionLoop(n.ID), previewImgs, previewVideo)
+		},
 	}
 
 	appendLog := func(line string) {
@@ -404,12 +583,29 @@ func (s *AppState) executeWorkflowDAG(
 	}
 
 	upsertThreadStep := func(n workflow.Node, status, roleBadge, resultBadge, outputPreview, filePath string, ok bool, durSec float64, inTok, outTok int64) {
-		if th == nil || msgID == "" {
+		if th == nil || curMsgID == "" {
 			return
 		}
 		itemID := "wf_node_" + n.ID
 		s.dispatchAgentUI(func() {
-			msg := s.findThreadMsg(th, msgID)
+			var msg *ThreadMessage
+			// If a user reply bubble was appended at the end of the thread (after pausing for input),
+			// start subsequent new workflow steps in a fresh agent message BELOW the user's bubble (Claude style),
+			// while still updating the already-waiting node's own block cleanly in place.
+			if status == "running" && len(th.Messages) > 0 && th.Messages[len(th.Messages)-1].Role == "user" {
+				newID := fmt.Sprintf("m_wf_%d", time.Now().UnixNano())
+				th.Messages = append(th.Messages, ThreadMessage{
+					ID:        newID,
+					Role:      "agent",
+					Provider:  provID,
+					Model:     modelID,
+					Meta:      fmt.Sprintf("%s · %s", i18n.L("工作流执行", "Workflow Run"), wf.Name),
+					StartedAt: time.Now(),
+				})
+				curMsgID = newID
+				th.ScrollToBottomSeq++
+			}
+			msg = s.findThreadMsg(th, curMsgID)
 			if msg == nil {
 				return
 			}
@@ -436,7 +632,29 @@ func (s *AppState) executeWorkflowDAG(
 			}
 			if status == "running" {
 				th.RunningStage = fmt.Sprintf(i18n.L("工作流节点：%s…", "Workflow step: %s…"), n.Label)
+			} else if status == "wait" {
+				th.RunningStage = fmt.Sprintf(i18n.L("等待用户输入：%s…", "Waiting for input: %s…"), n.Label)
 			}
+		})
+	}
+
+	attachThreadStepImages := func(n workflow.Node, refs []agent.ContextRef, folderPath string) {
+		if th == nil || curMsgID == "" || len(refs) == 0 {
+			return
+		}
+		itemID := "wf_node_" + n.ID
+		refsCopy := append([]agent.ContextRef(nil), refs...)
+		s.dispatchAgentUI(func() {
+			msg := s.findThreadMsg(th, curMsgID)
+			if msg == nil {
+				return
+			}
+			blk := s.findOrAppendBlock(msg, itemID, "subagent")
+			blk.MediaImages = refsCopy
+			if folderPath != "" {
+				blk.FolderPath = folderPath
+			}
+			th.ScrollToBottomSeq++
 		})
 	}
 
@@ -444,13 +662,13 @@ func (s *AppState) executeWorkflowDAG(
 		mu.Lock()
 		defer mu.Unlock()
 		var parts []string
-		for _, e := range wf.Edges {
-			if e.To != nodeID || e.Loop {
+		for _, e := range wfSnap.Edges {
+			if e.To != nodeID || e.IsLoop() {
 				continue
 			}
 			if out, ok := nodeOutputs[e.From]; ok && strings.TrimSpace(out) != "" {
 				lbl := e.From
-				for _, nd := range wf.Nodes {
+				for _, nd := range wfSnap.Nodes {
 					if nd.ID == e.From {
 						lbl = fmt.Sprintf("%s (%s)", nd.Label, nd.ID)
 						break
@@ -493,7 +711,31 @@ func (s *AppState) executeWorkflowDAG(
 		return absFile, dispFile
 	}
 
-	runErr := workflow.Execute(ctx, wf, func(nctx context.Context, n workflow.Node, iter int) (workflow.NodeResult, error) {
+	runOpts := workflow.RunOptions{
+		Scope:          evalScope,
+		InitialInputs:  opt.InitialInputs,
+		CheckpointPath: checkpointPath,
+		ResumeFrom:     opt.ResumeFrom,
+		OnSnapshot: func(snap workflow.NodeRunSnapshot) {
+			// Truncate rawText in memory for 60fps UI safety (full output lives on disk in artifact file)
+			uiSnap := snap
+			uiSnap.RawText = truncateRunes(uiSnap.RawText, 16000)
+			if opt.OnSnapshot != nil {
+				opt.OnSnapshot(uiSnap)
+			}
+			s.dispatchAgentUI(func() {
+				if s.WfNodeSnapshots == nil {
+					s.WfNodeSnapshots = map[string]map[string][]workflow.NodeRunSnapshot{}
+				}
+				if s.WfNodeSnapshots[wf.ID] == nil {
+					s.WfNodeSnapshots[wf.ID] = map[string][]workflow.NodeRunSnapshot{}
+				}
+				s.WfNodeSnapshots[wf.ID][uiSnap.NodeID] = append(s.WfNodeSnapshots[wf.ID][uiSnap.NodeID], uiSnap)
+			})
+		},
+	}
+
+	runErr := workflow.ExecuteWithOptions(ctx, wfSnap, runOpts, func(nctx context.Context, n workflow.Node, iter int) (workflow.NodeResult, error) {
 		nodeStart := time.Now()
 		roleBadge := workflowNodeBadge(n)
 		upsertThreadStep(n, "running", roleBadge, "", "", "", true, 0, 0, 0)
@@ -503,8 +745,11 @@ func (s *AppState) executeWorkflowDAG(
 		seq := nodeSeq
 		mu.Unlock()
 
+		effScope := workflow.EffectiveScope(nctx, evalScope)
+		resolvedInputs := workflow.ResolveBindings(n.Inputs, effScope, n.ID)
+
 		var (
-			res        = workflow.NodeResult{CostUSD: 0}
+			res        = workflow.NodeResult{CostUSD: 0, Inputs: resolvedInputs, Outputs: map[string]any{}}
 			outText    string
 			stepStatus = "done"
 			stepOK     = true
@@ -514,23 +759,120 @@ func (s *AppState) executeWorkflowDAG(
 
 		switch n.Type {
 		case "trigger":
-			brief := strings.TrimSpace(firstNonEmpty(opt.PromptOverride, n.Detail, wf.Desc, wf.Name))
+			brief := strings.TrimSpace(firstNonEmpty(opt.PromptOverride, n.Detail, wfSnap.Desc, wfSnap.Name))
+			for _, f := range n.InputSchema {
+				if f.Name != "" && f.Default != "" {
+					res.Outputs[f.Name] = coerceGateFieldValue(f.Type, f.Default)
+				}
+			}
+			for k, v := range opt.InitialInputs {
+				res.Outputs[k] = v
+			}
+			primaryField := pickPrimaryInputField(n.InputSchema)
+			if strings.TrimSpace(opt.PromptOverride) != "" && len(n.InputSchema) > 0 {
+				if _, exists := opt.InitialInputs[primaryField]; !exists {
+					res.Outputs[primaryField] = strings.TrimSpace(opt.PromptOverride)
+				}
+			}
+
+			shouldWaitStart := opt.InteractiveHuman &&
+				opt.TriggerSource != "cron" && opt.TriggerSource != "single_node" && opt.TriggerSource != "subworkflow" && opt.TriggerSource != "webhook" &&
+				len(opt.InitialInputs) == 0 && strings.TrimSpace(opt.PromptOverride) == "" &&
+				workflow.NodeNeedsStartInput(n)
+
+			userRawInput := strings.TrimSpace(opt.PromptOverride)
+			if shouldWaitStart {
+				waitDetail := firstNonEmpty(n.Detail, wfSnap.Desc, i18n.L("请在下方输入框输入本次任务内容，按 Enter 发送后继续执行", "Enter your input below and press Enter to continue"))
+				upsertThreadStep(n, "wait", roleBadge, i18n.L("等待输入", "Waiting"), waitDetail, "", true, 0, 0, 0)
+				dec, herr := s.waitForInteractiveGate(nctx, runID, wf.ID, wf.Name, threadIDOf(th), n, "start_input", waitDetail, "", n.InputSchema, false, nil, "")
+				if herr != nil {
+					return res, herr
+				}
+				if dec.Canceled {
+					return res, context.Canceled
+				}
+				for k, v := range dec.Inputs {
+					res.Outputs[k] = v
+				}
+				if dec.Feedback != "" {
+					userRawInput = strings.TrimSpace(dec.Feedback)
+					if len(n.InputSchema) > 0 && primaryField != "" {
+						if curVal, ok := res.Outputs[primaryField]; !ok || strings.TrimSpace(fmt.Sprintf("%v", curVal)) == "" {
+							res.Outputs[primaryField] = userRawInput
+						}
+					}
+				}
+				if len(dec.Inputs) > 0 {
+					evalScope.SetInitialInputs(dec.Inputs)
+					if dramaPipe != nil {
+						if ep := parseEpisodeNo(dec.Inputs["episode_no"]); ep > 0 {
+							dramaPipe.EpisodeNo = ep
+						}
+					}
+				}
+			}
+
+			if len(n.InputSchema) > 0 && primaryField != "" {
+				if v, ok := res.Outputs[primaryField]; ok && v != nil {
+					if sVal := strings.TrimSpace(fmt.Sprintf("%v", v)); sVal != "" {
+						brief = sVal
+					}
+				}
+			} else if userRawInput != "" {
+				brief = userRawInput
+			}
+			if t, ok := res.Outputs["topic"].(string); ok && strings.TrimSpace(t) != "" && opt.PromptOverride == "" {
+				brief = strings.TrimSpace(t)
+			}
+			if userRawInput == "" {
+				userRawInput = brief
+			}
+			res.Outputs["brief"] = brief
+			res.Outputs["input"] = userRawInput
+			mu.Lock()
+			if strings.TrimSpace(brief) != "" {
+				runtimeBrief = brief
+			}
+			mu.Unlock()
 			outText = fmt.Sprintf("触发方式：%s\n任务输入：%s\n工作目录：%s\n产物输出目录：%s",
 				firstNonEmpty(opt.TriggerSource, "manual"), brief, firstNonEmpty(workDir, "(无本地目录)"), displayDir)
-			res.Output = fmt.Sprintf("触发器「%s」已启动", n.Label)
+			res.Output = firstNonEmpty(firstLineSummary(brief, 120), fmt.Sprintf("触发器「%s」已启动", n.Label))
 
 		case "agent":
+			renderedPrompt := workflow.RenderTemplate(firstNonEmpty(n.Prompt, n.Detail, n.Label), effScope, n.ID)
 			if !useRealAgents {
 				// Fast deterministic mode for headless unit tests without an injected driver
-				outText = fmt.Sprintf("节点「%s」(%s) 已按指令完成：\n%s", n.Label, roleBadge, firstNonEmpty(n.Prompt, wf.Desc))
+				outText = fmt.Sprintf("节点「%s」(%s) 已按指令完成：\n%s", n.Label, roleBadge, firstNonEmpty(renderedPrompt, wfSnap.Desc))
 				res.Output = fmt.Sprintf("Agent 节点「%s」执行完成", n.Label)
-				res.CostUSD = 0.08
+				res.CostUSD = 0.02
 			} else {
 				nodeProvID := firstNonEmpty(n.Provider, provID, s.ActiveProv)
-				nodeModel := firstNonEmpty(n.Model, modelID, s.ActiveModel)
+				nodeModel := firstNonEmpty(n.Model, wfSnap.Defaults.Model, modelID, s.ActiveModel)
 				nodeEffort := firstNonEmpty(n.Effort, effort, "高")
-				prov := s.ProviderByID(nodeProvID)
-				drv, _, diagTitle, diagDetail := s.buildAgentDriver(prov)
+
+				var prov *Provider
+				var overrideKey string
+				if n.ModelOverride != nil && strings.TrimSpace(n.ModelOverride.BaseURL) != "" {
+					proto := firstNonEmpty(n.ModelOverride.Protocol, "openai")
+					ephemeral := Provider{
+						ID:       "wf_custom_" + n.ID,
+						Name:     fmt.Sprintf("Custom (%s)", firstNonEmpty(nodeModel, n.Label)),
+						Kind:     "api",
+						Protocol: proto,
+						BaseURL:  strings.TrimSpace(n.ModelOverride.BaseURL),
+						Models:   []agent.ModelInfo{{ID: nodeModel, Label: nodeModel}},
+					}
+					prov = &ephemeral
+					overrideKey = cfgSnap.NodeAPIKeys[n.ID]
+					nodeProvID = ephemeral.ID
+				} else if p, ok := cfgSnap.Providers[nodeProvID]; ok {
+					cp := p
+					prov = &cp
+				} else {
+					prov = s.ProviderByID(nodeProvID)
+				}
+
+				drv, _, diagTitle, diagDetail := s.buildAgentDriverWithKey(prov, overrideKey)
 				if drv == nil {
 					err := fmt.Errorf("%s: %s", diagTitle, diagDetail)
 					dur := time.Since(nodeStart).Seconds()
@@ -543,56 +885,91 @@ func (s *AppState) executeWorkflowDAG(
 						Status: "failed", DurationSec: dur, FilePath: absF, DisplayPath: dispF, Summary: err.Error(),
 					})
 					mu.Unlock()
+					res.ArtifactPath = absF
 					return res, err
 				}
 
 				subDef, hasSub := agent.FindSubagentDef(s.AvailableSubagents(), n.SubagentType)
 				needsWrite := workflowNodeNeedsWrite(n)
-				perm := policy.Auto
-				if n.Perm == "只读" || n.Perm == "readonly" {
-					perm = policy.ReadOnly
-				} else if n.Perm == "完全访问" || n.Perm == "full" {
-					perm = policy.FullAccess
-				} else if !needsWrite && hasSub && subDef.ReadOnly {
-					perm = policy.ReadOnly
-				}
+				perm := resolveNodePermission(n, needsWrite, hasSub && subDef.ReadOnly)
 				planMode := !needsWrite && n.SubagentType == "plan"
 
 				upstream := collectUpstreamContext(n.ID)
 				var promptSB strings.Builder
 				promptSB.WriteString(fmt.Sprintf("# 工作流节点：%s (%s)\n", n.Label, n.ID))
-				promptSB.WriteString(fmt.Sprintf("- 所属工作流：%s\n", wf.Name))
+				promptSB.WriteString(fmt.Sprintf("- 所属工作流：%s\n", wfSnap.Name))
 				promptSB.WriteString(fmt.Sprintf("- 工作目录：%s\n", firstNonEmpty(workDir, ".")))
 				promptSB.WriteString(fmt.Sprintf("- 本次运行产物目录：%s（绝对路径：%s）\n", displayDir, absDir))
-				if strings.TrimSpace(opt.PromptOverride) != "" {
-					promptSB.WriteString("\n## 任务输入\n" + strings.TrimSpace(opt.PromptOverride) + "\n")
+				mu.Lock()
+				effectiveBrief := runtimeBrief
+				mu.Unlock()
+				if strings.TrimSpace(effectiveBrief) != "" {
+					promptSB.WriteString("\n## 任务输入\n" + strings.TrimSpace(effectiveBrief) + "\n")
+				}
+				if len(resolvedInputs) > 0 {
+					if ib, err := json.MarshalIndent(resolvedInputs, "", "  "); err == nil {
+						promptSB.WriteString("\n## 绑定入参 (Inputs)\n```json\n" + string(ib) + "\n```\n")
+					}
 				}
 				if upstream != "" {
 					promptSB.WriteString("\n## 上游节点输出\n" + upstream + "\n")
 				}
 				promptSB.WriteString("\n## 本节点具体指令\n")
-				promptSB.WriteString(firstNonEmpty(n.Prompt, n.Detail, n.Label) + "\n")
+				promptSB.WriteString(renderedPrompt + "\n")
+				if schemaBlock := buildNodeOutputSchemaPrompt(n.OutputSchema); schemaBlock != "" {
+					promptSB.WriteString(schemaBlock)
+				}
 				promptSB.WriteString(fmt.Sprintf("\n## 交付要求\n1. 若本节点要求生成文档/脚本/JSON/字幕等文件，请直接创建写入到项目目录或 `%s/` 中。\n2. 你的最终文字输出也会自动归档为该节点的 Markdown 产物文件，请给出完整可直接使用的内容，并在末尾列出本次新增或修改的文件路径。\n", displayDir))
 
-				rolePrompt := ""
+				rolePrompt := strings.TrimSpace(workflow.RenderTemplate(n.SystemPrompt, effScope, n.ID))
 				if hasSub && strings.TrimSpace(subDef.SystemPrompt) != "" {
-					rolePrompt = strings.TrimSpace(subDef.SystemPrompt)
+					if rolePrompt != "" {
+						rolePrompt = strings.TrimSpace(subDef.SystemPrompt) + "\n\n" + rolePrompt
+					} else {
+						rolePrompt = strings.TrimSpace(subDef.SystemPrompt)
+					}
 				}
 				sysPrompt := agent.BuildSystemPrompt(workDir, planMode, perm == policy.ReadOnly, nil)
 				if rolePrompt != "" {
 					sysPrompt = rolePrompt + "\n\n" + sysPrompt
 				}
+
+				// Global Computer Use inheritance (zero per-node toggle!)
 				var activeCU *computeruse.Controller
-				for _, tName := range n.Tools {
-					if strings.EqualFold(strings.TrimSpace(tName), "Computer Use") && s.IsComputerUseActiveForTurn() {
-						activeCU = s.ComputerUse
-						sysPrompt = agent.AppendComputerUsePrompt(sysPrompt, perm == policy.ReadOnly)
-						break
-					}
+				if cfgSnap.ComputerUseActive {
+					activeCU = s.ComputerUse
+					sysPrompt = agent.AppendComputerUsePrompt(sysPrompt, perm == policy.ReadOnly || planMode)
 				}
 
-				effectiveModel := s.ResolveEffectiveModelID(nodeProvID, nodeModel, nodeEffort)
-				extraPATH := strings.Join(cliSearchDirs(), string(os.PathListSeparator))
+				// Per-node MCP binding injection
+				var extTools []agent.ExternalTool
+				var mcpCfgPath string
+				cleanupMCPCfg := func() {}
+				if len(n.MCPBindings) > 0 {
+					if prov != nil && prov.Kind == "api" {
+						var note string
+						extTools, note = cfgSnap.buildNodeMCPExternalTools(nctx, mcpPool, n.MCPBindings)
+						sysPrompt += note
+					} else if strings.EqualFold(nodeProvID, "claude") {
+						mcpCfgPath, cleanupMCPCfg = cfgSnap.writeScopedClaudeMCPConfig(n.MCPBindings)
+					} else {
+						_, note := cfgSnap.buildNodeMCPExternalTools(nctx, mcpPool, n.MCPBindings)
+						sysPrompt += note
+					}
+				}
+				defer cleanupMCPCfg()
+
+				effectiveModel := nodeModel
+				if prov != nil && prov.Kind != "api" {
+					effectiveModel = s.ResolveEffectiveModelID(nodeProvID, nodeModel, nodeEffort)
+				}
+
+				var tempOverride *float64
+				var maxTokOverride int
+				if n.ModelOverride != nil {
+					tempOverride = n.ModelOverride.Temperature
+					maxTokOverride = n.ModelOverride.MaxTokens
+				}
 
 				var textBuf strings.Builder
 				var localEdited []ChangeFileRef
@@ -600,14 +977,19 @@ func (s *AppState) executeWorkflowDAG(
 					ThreadID:      threadIDOf(th),
 					ProviderID:    nodeProvID,
 					BinPath:       provBinPath(prov),
-					ExtraPATH:     extraPATH,
+					ExtraPATH:     cfgSnap.ExtraPATH,
 					Workdir:       workDir,
 					Model:         effectiveModel,
 					Effort:        agent.Effort(nodeEffort),
+					Temperature:   tempOverride,
+					MaxTokens:     maxTokOverride,
 					Permission:    perm,
 					PlanMode:      planMode,
+					AllowedTools:  agent.NormalizeNodeTools(n.Tools),
 					ComputerUse:   activeCU,
 					SubagentDepth: 1,
+					ExternalTools: extTools,
+					MCPConfigPath: mcpCfgPath,
 					SystemPrompt:  sysPrompt,
 					RolePrompt:    rolePrompt,
 					Policy:        s.Policy,
@@ -646,6 +1028,7 @@ func (s *AppState) executeWorkflowDAG(
 						Status: "failed", DurationSec: dur, FilePath: absF, DisplayPath: dispF, Summary: serr.Error(),
 					})
 					mu.Unlock()
+					res.ArtifactPath = absF
 					return res, serr
 				}
 				sendErr := sess.Send(nctx, agent.UserTurn{Text: promptSB.String()})
@@ -665,6 +1048,7 @@ func (s *AppState) executeWorkflowDAG(
 						Status: "failed", DurationSec: dur, FilePath: absF, DisplayPath: dispF, Summary: sendErr.Error(),
 					})
 					mu.Unlock()
+					res.ArtifactPath = absF
 					return res, sendErr
 				}
 
@@ -672,8 +1056,17 @@ func (s *AppState) executeWorkflowDAG(
 				if outText == "" {
 					outText = fmt.Sprintf("Agent 节点「%s」已完成执行（无额外文本输出）。", n.Label)
 				}
+				// Extract structured JSON object fields into EvalScope (nX.<key> + nX.json)
+				if obj, ok := workflow.ExtractJSONObject(outText); ok {
+					res.Outputs["json"] = obj
+					for k, v := range obj {
+						res.Outputs[k] = v
+					}
+				}
 				res.Output = firstLineSummary(outText, 120)
-				res.CostUSD = 0.08
+				res.CostUSD = s.ResolveModelCostUSD(prov, effectiveModel, stepInTok, stepOutTok)
+				res.TokensIn = stepInTok
+				res.TokensOut = stepOutTok
 				mu.Lock()
 				for _, ef := range localEdited {
 					editedFiles = mergeChangeFileRef(editedFiles, ef)
@@ -683,159 +1076,546 @@ func (s *AppState) executeWorkflowDAG(
 				mu.Unlock()
 			}
 
-			// Real Short Drama media post-processing for story/keyframe/audio Agent nodes
+			// Persist drama text deliverables cleanly; legacy v1 workflows (without explicit media tools) keep backward-compatible hooks.
 			if dramaPipe != nil {
-				switch n.ID {
-				case "n2":
-					_ = ensureDramaTextFile(filepath.Join(dramaPipe.DramaDir, "bible.md"), outText)
-				case "n3":
-					_ = ensureDramaTextFile(filepath.Join(dramaPipe.DramaDir, "ep01_script.md"), outText)
-				case "n4":
-					brief, bible, script, _ := dramaInputs()
-					sb := dramaPipe.EnsureStoryboard(brief, bible, script, outText)
-					mu.Lock()
-					finalDramaTitle = sb.Title
-					mu.Unlock()
-				case "n5":
-					brief, bible, script, storyboard := dramaInputs()
-					if kfRes, kerr := dramaPipe.RunKeyframesStage(nctx, brief, bible, script, storyboard); kerr == nil {
-						mu.Lock()
-						finalCoverPath = kfRes.CoverPath
-						mu.Unlock()
-						kfDir := filepath.Join(dramaPipe.AssetsDir, "keyframes")
-						if len(kfRes.KeyframePaths) > 0 {
-							kfDir = filepath.Dir(kfRes.KeyframePaths[0])
+				if hasExplicitMedia {
+					switch n.ID {
+					case "n2":
+						_ = ensureDramaTextFile(filepath.Join(dramaPipe.DramaDir, "bible.md"), outText, startedAt)
+					case "n3":
+						seriesID, brief, bible, _, _, _ := dramaInputsFull()
+						cd := dramaPipe.EnsureCastDesign(seriesID, brief, bible, outText)
+						if cd != nil {
+							res.Outputs["character_count"] = len(cd.Characters)
+							res.Outputs["scene_count"] = len(cd.Scenes)
 						}
-						outText += fmt.Sprintf("\n\n---\n### 已自动渲染 9:16 分镜关键帧图（%d 张）\n- 渲染引擎：%s\n- 关键帧目录：`%s`\n- 短剧海报封面：`%s`\n",
-							len(kfRes.KeyframePaths), kfRes.EngineLabel, displayRelOrAbs(workDir, kfDir), displayRelOrAbs(workDir, kfRes.CoverPath))
-						res.Output = fmt.Sprintf("已生成 %d 张 9:16 关键帧图 (%s)", len(kfRes.KeyframePaths), kfRes.EngineLabel)
+					case "n6":
+						_ = ensureDramaTextFile(filepath.Join(dramaPipe.DramaDir, "ep01_script.md"), outText, startedAt)
+					case "n7":
+						brief, bible, script, _ := dramaInputs()
+						sb := dramaPipe.EnsureStoryboard(brief, bible, script, outText)
+						mu.Lock()
+						finalDramaTitle = sb.Title
+						mu.Unlock()
+						res.Outputs["title"] = sb.Title
+						res.Outputs["episode"] = sb.Episode
 					}
-				case "n7":
-					brief, bible, script, storyboard := dramaInputs()
-					if aRes, aerr := dramaPipe.RunAudioStage(nctx, brief, bible, script, storyboard); aerr == nil {
-						outText += fmt.Sprintf("\n\n---\n### 已自动合成配音、BGM 与字幕\n- 配音引擎：%s\n- 总时长：%.1fs（%d 个镜头）\n- 混音音轨：`%s`\n- 字幕文件：`%s`\n",
-							aRes.TTSEngine, aRes.TotalDurSec, aRes.ShotAudioCnt, displayRelOrAbs(workDir, aRes.MasterWAVPath), displayRelOrAbs(workDir, aRes.SRTPath))
-						res.Output = fmt.Sprintf("已合成 %.1fs 配音+BGM 与 SRT 字幕", aRes.TotalDurSec)
+				} else {
+					switch n.ID {
+					case "n2":
+						_ = ensureDramaTextFile(filepath.Join(dramaPipe.DramaDir, "bible.md"), outText, startedAt)
+					case "n3":
+						_ = ensureDramaTextFile(filepath.Join(dramaPipe.DramaDir, "ep01_script.md"), outText, startedAt)
+					case "n4":
+						brief, bible, script, _ := dramaInputs()
+						sb := dramaPipe.EnsureStoryboard(brief, bible, script, outText)
+						mu.Lock()
+						finalDramaTitle = sb.Title
+						mu.Unlock()
+					case "n5":
+						brief, bible, script, storyboard := dramaInputs()
+						if kfRes, kerr := dramaPipe.RunKeyframesStage(nctx, brief, bible, script, storyboard); kerr == nil {
+							mu.Lock()
+							finalCoverPath = kfRes.CoverPath
+							mu.Unlock()
+							kfDir := filepath.Join(dramaPipe.AssetsDir, "keyframes")
+							if len(kfRes.KeyframePaths) > 0 {
+								kfDir = filepath.Dir(kfRes.KeyframePaths[0])
+							}
+							outText += fmt.Sprintf("\n\n---\n### 已自动渲染 9:16 分镜关键帧图（%d 张）\n- 渲染引擎：%s\n- 关键帧目录：`%s`\n- 短剧海报封面：`%s`\n",
+								len(kfRes.KeyframePaths), kfRes.EngineLabel, displayRelOrAbs(workDir, kfDir), displayRelOrAbs(workDir, kfRes.CoverPath))
+							res.Output = fmt.Sprintf("已生成 %d 张 9:16 关键帧图 (%s)", len(kfRes.KeyframePaths), kfRes.EngineLabel)
+							var imgPaths []string
+							if kfRes.CoverPath != "" {
+								imgPaths = append(imgPaths, kfRes.CoverPath)
+							}
+							imgPaths = append(imgPaths, kfRes.KeyframePaths...)
+							attachThreadStepImages(n, BuildWorkflowImageRefs(dramaPipe, imgPaths), kfDir)
+						}
+					case "n7":
+						brief, bible, script, storyboard := dramaInputs()
+						if aRes, aerr := dramaPipe.RunAudioStage(nctx, brief, bible, script, storyboard); aerr == nil {
+							outText += fmt.Sprintf("\n\n---\n### 已自动合成配音、BGM 与字幕\n- 配音引擎：%s\n- 总时长：%.1fs（%d 个镜头）\n- 混音音轨：`%s`\n- 字幕文件：`%s`\n",
+								aRes.TTSEngine, aRes.TotalDurSec, aRes.ShotAudioCnt, displayRelOrAbs(workDir, aRes.MasterWAVPath), displayRelOrAbs(workDir, aRes.SRTPath))
+							res.Output = fmt.Sprintf("已合成 %.1fs 配音+BGM 与 SRT 字幕", aRes.TotalDurSec)
+						}
 					}
 				}
 			}
 
 		case "tool":
+			tc := n.ToolCfg
+			kind := "shell"
+			if tc != nil && tc.Kind != "" {
+				kind = tc.Kind
+			}
 			cmdStr := strings.TrimSpace(n.Detail)
-			if dramaPipe != nil && isDramaClipsTool(workDir, n, cmdStr) {
-				brief, bible, script, storyboard := dramaInputs()
-				msg, perr := dramaPipe.RunClipsPrepStage(nctx, brief, bible, script, storyboard)
-				if perr != nil {
-					stepOK = false
-					stepStatus = "warn"
-					outText = "分镜视觉与运镜轨道准备提示：" + perr.Error()
-					res.Output = perr.Error()
-				} else {
-					outText = msg
-					res.Output = firstLineSummary(msg, 100)
+			if tc != nil && strings.TrimSpace(tc.Command) != "" {
+				cmdStr = strings.TrimSpace(tc.Command)
+			}
+
+			switch {
+			case kind == "image_gen":
+				fields, tOut, tSum, tCost, terr := s.executeWorkflowImageGenTool(nctx, n, iter, execEnv)
+				for k, v := range fields {
+					res.Outputs[k] = v
 				}
-			} else if dramaPipe != nil && isDramaMasterTool(workDir, n, cmdStr) {
-				brief, bible, script, storyboard := dramaInputs()
-				if !useRealAgents {
-					// Fast deterministic unit test mode: prepare keyframes + audio + SRT without slow H.264 encode
-					_, _ = dramaPipe.RunKeyframesStage(nctx, brief, bible, script, storyboard)
-					aRes, _ := dramaPipe.RunAudioStage(nctx, brief, bible, script, storyboard)
-					outText = fmt.Sprintf("短剧媒资已就绪（离线单测快速模式）：混音 `%s`、字幕 `%s`。", displayRelOrAbs(workDir, aRes.MasterWAVPath), displayRelOrAbs(workDir, aRes.SRTPath))
-					res.Output = "短剧媒资与字幕准备完成"
-				} else {
-					cRes, cerr := dramaPipe.RunMasterMP4Stage(nctx, brief, bible, script, storyboard)
-					if cerr != nil {
+				res.CostUSD += tCost
+				outText = firstNonEmpty(tOut, n.Label)
+				res.Output = firstNonEmpty(tSum, n.Label)
+				if terr != nil {
+					dur := time.Since(nodeStart).Seconds()
+					absF, dispF := writeNodeFile(n, seq, "failed", dur, outText+"\n\nError: "+terr.Error())
+					upsertThreadStep(n, "failed", roleBadge, i18n.L("失败", "Failed"), terr.Error(), absF, false, dur, 0, 0)
+					mu.Lock()
+					nodeOK[n.ID] = false
+					nodeArtifacts = append(nodeArtifacts, WorkflowNodeArtifact{
+						Seq: seq, NodeID: n.ID, Label: n.Label, Type: n.Type,
+						Status: "failed", DurationSec: dur, FilePath: absF, DisplayPath: dispF, Summary: terr.Error(),
+					})
+					mu.Unlock()
+					res.ArtifactPath = absF
+					res.RawText = outText
+					return res, terr
+				}
+				if imgPaths := toStringSliceAny(fields["images"]); len(imgPaths) > 0 {
+					folder := filepath.Dir(imgPaths[0])
+					if execEnv.dramaPipe != nil && n.ToolCfg != nil && (n.ToolCfg.MediaMode == "character_sheet" || n.ToolCfg.MediaMode == "scene_concept") {
+						folder = execEnv.dramaPipe.AssetsDir
+					}
+					attachThreadStepImages(n, BuildWorkflowImageRefs(execEnv.dramaPipe, imgPaths), folder)
+				} else if pStr, ok := fields["image_path"].(string); ok && strings.TrimSpace(pStr) != "" {
+					attachThreadStepImages(n, BuildWorkflowImageRefs(execEnv.dramaPipe, []string{pStr}), filepath.Dir(pStr))
+				}
+
+			case kind == "video_gen":
+				fields, tOut, tSum, tCost, terr := s.executeWorkflowVideoGenTool(nctx, n, execEnv)
+				for k, v := range fields {
+					res.Outputs[k] = v
+				}
+				res.CostUSD += tCost
+				outText = firstNonEmpty(tOut, n.Label)
+				res.Output = firstNonEmpty(tSum, n.Label)
+				if terr != nil {
+					dur := time.Since(nodeStart).Seconds()
+					absF, dispF := writeNodeFile(n, seq, "failed", dur, outText+"\n\nError: "+terr.Error())
+					upsertThreadStep(n, "failed", roleBadge, i18n.L("失败", "Failed"), terr.Error(), absF, false, dur, 0, 0)
+					mu.Lock()
+					nodeOK[n.ID] = false
+					nodeArtifacts = append(nodeArtifacts, WorkflowNodeArtifact{
+						Seq: seq, NodeID: n.ID, Label: n.Label, Type: n.Type,
+						Status: "failed", DurationSec: dur, FilePath: absF, DisplayPath: dispF, Summary: terr.Error(),
+					})
+					mu.Unlock()
+					res.ArtifactPath = absF
+					res.RawText = outText
+					return res, terr
+				}
+
+			case kind == "tts_audio":
+				fields, tOut, tSum, terr := s.executeWorkflowTTSAudioTool(nctx, n, execEnv)
+				for k, v := range fields {
+					res.Outputs[k] = v
+				}
+				outText = firstNonEmpty(tOut, n.Label)
+				res.Output = firstNonEmpty(tSum, n.Label)
+				if terr != nil {
+					dur := time.Since(nodeStart).Seconds()
+					absF, dispF := writeNodeFile(n, seq, "failed", dur, outText+"\n\nError: "+terr.Error())
+					upsertThreadStep(n, "failed", roleBadge, i18n.L("失败", "Failed"), terr.Error(), absF, false, dur, 0, 0)
+					mu.Lock()
+					nodeOK[n.ID] = false
+					nodeArtifacts = append(nodeArtifacts, WorkflowNodeArtifact{
+						Seq: seq, NodeID: n.ID, Label: n.Label, Type: n.Type,
+						Status: "failed", DurationSec: dur, FilePath: absF, DisplayPath: dispF, Summary: terr.Error(),
+					})
+					mu.Unlock()
+					res.ArtifactPath = absF
+					res.RawText = outText
+					return res, terr
+				}
+
+			case kind == "video_edit":
+				fields, tOut, tSum, tStatus, tOK, terr := s.executeWorkflowVideoEditTool(nctx, n, execEnv)
+				for k, v := range fields {
+					res.Outputs[k] = v
+				}
+				outText = firstNonEmpty(tOut, n.Label)
+				res.Output = firstNonEmpty(tSum, n.Label)
+				if tStatus != "" {
+					stepStatus = tStatus
+				}
+				stepOK = tOK
+				if terr != nil {
+					dur := time.Since(nodeStart).Seconds()
+					absF, dispF := writeNodeFile(n, seq, "failed", dur, outText+"\n\nError: "+terr.Error())
+					upsertThreadStep(n, "failed", roleBadge, i18n.L("失败", "Failed"), terr.Error(), absF, false, dur, 0, 0)
+					mu.Lock()
+					nodeOK[n.ID] = false
+					nodeArtifacts = append(nodeArtifacts, WorkflowNodeArtifact{
+						Seq: seq, NodeID: n.ID, Label: n.Label, Type: n.Type,
+						Status: "failed", DurationSec: dur, FilePath: absF, DisplayPath: dispF, Summary: terr.Error(),
+					})
+					mu.Unlock()
+					res.ArtifactPath = absF
+					res.RawText = outText
+					return res, terr
+				}
+
+			case kind == "platform_publish":
+				fields, tOut, tSum, terr := s.executeWorkflowPlatformPublishTool(nctx, n, execEnv)
+				for k, v := range fields {
+					res.Outputs[k] = v
+				}
+				outText = firstNonEmpty(tOut, n.Label)
+				res.Output = firstNonEmpty(tSum, n.Label)
+				if terr != nil {
+					dur := time.Since(nodeStart).Seconds()
+					absF, dispF := writeNodeFile(n, seq, "failed", dur, outText+"\n\nError: "+terr.Error())
+					upsertThreadStep(n, "failed", roleBadge, i18n.L("失败", "Failed"), terr.Error(), absF, false, dur, 0, 0)
+					mu.Lock()
+					nodeOK[n.ID] = false
+					nodeArtifacts = append(nodeArtifacts, WorkflowNodeArtifact{
+						Seq: seq, NodeID: n.ID, Label: n.Label, Type: n.Type,
+						Status: "failed", DurationSec: dur, FilePath: absF, DisplayPath: dispF, Summary: terr.Error(),
+					})
+					mu.Unlock()
+					res.ArtifactPath = absF
+					res.RawText = outText
+					return res, terr
+				}
+
+			case kind == "browser":
+				fields, tOut, tSum, tStatus, tOK, terr := s.executeWorkflowBrowserTool(nctx, n, execEnv)
+				for k, v := range fields {
+					res.Outputs[k] = v
+				}
+				outText = firstNonEmpty(tOut, n.Label)
+				res.Output = firstNonEmpty(tSum, n.Label)
+				if tStatus != "" {
+					stepStatus = tStatus
+				}
+				stepOK = tOK
+				if terr != nil {
+					dur := time.Since(nodeStart).Seconds()
+					absF, dispF := writeNodeFile(n, seq, "failed", dur, outText+"\n\nError: "+terr.Error())
+					upsertThreadStep(n, "failed", roleBadge, i18n.L("失败", "Failed"), terr.Error(), absF, false, dur, 0, 0)
+					mu.Lock()
+					nodeOK[n.ID] = false
+					nodeArtifacts = append(nodeArtifacts, WorkflowNodeArtifact{
+						Seq: seq, NodeID: n.ID, Label: n.Label, Type: n.Type,
+						Status: "failed", DurationSec: dur, FilePath: absF, DisplayPath: dispF, Summary: terr.Error(),
+					})
+					mu.Unlock()
+					res.ArtifactPath = absF
+					res.RawText = outText
+					return res, terr
+				}
+
+			case kind == "subworkflow":
+				fields, tOut, tSum, terr := s.executeWorkflowSubworkflowTool(nctx, n, execEnv)
+				for k, v := range fields {
+					res.Outputs[k] = v
+				}
+				outText = firstNonEmpty(tOut, n.Label)
+				res.Output = firstNonEmpty(tSum, n.Label)
+				if terr != nil {
+					dur := time.Since(nodeStart).Seconds()
+					absF, dispF := writeNodeFile(n, seq, "failed", dur, outText+"\n\nError: "+terr.Error())
+					upsertThreadStep(n, "failed", roleBadge, i18n.L("失败", "Failed"), terr.Error(), absF, false, dur, 0, 0)
+					mu.Lock()
+					nodeOK[n.ID] = false
+					nodeArtifacts = append(nodeArtifacts, WorkflowNodeArtifact{
+						Seq: seq, NodeID: n.ID, Label: n.Label, Type: n.Type,
+						Status: "failed", DurationSec: dur, FilePath: absF, DisplayPath: dispF, Summary: terr.Error(),
+					})
+					mu.Unlock()
+					res.ArtifactPath = absF
+					res.RawText = outText
+					return res, terr
+				}
+
+			case kind == "drama" || (!hasExplicitMedia && dramaPipe != nil && (isDramaClipsTool(workDir, n, cmdStr) || isDramaMasterTool(workDir, n, cmdStr))):
+				if dramaPipe != nil && isDramaClipsTool(workDir, n, cmdStr) {
+					brief, bible, script, storyboard := dramaInputs()
+					msg, perr := dramaPipe.RunClipsPrepStage(nctx, brief, bible, script, storyboard)
+					if perr != nil {
 						stepOK = false
 						stepStatus = "warn"
-						mu.Lock()
-						nodeMissingEnv[n.ID] = true
-						mu.Unlock()
-						outText = fmt.Sprintf("原生视频编码提示：`%v`\n\n（所有分镜关键帧 PNG、配音 WAV 与 SRT 字幕均已成功保存在 `%s`。）", cerr, displayRelOrAbs(workDir, dramaPipe.AssetsDir))
-						res.Output = "视频编码提示：" + firstLineSummary(cerr.Error(), 80)
+						res.Outputs["exitCode"] = 1
+						outText = "分镜视觉与运镜轨道准备提示：" + perr.Error()
+						res.Output = perr.Error()
 					} else {
-						sizeMB := float64(cRes.SizeBytes) / (1024.0 * 1024.0)
-						metaStr := fmt.Sprintf("9:16 · %d×%d · %dfps H.264+AAC · %.1fs · %.2f MB", cRes.Width, cRes.Height, cRes.FPS, cRes.Duration, sizeMB)
-						mu.Lock()
-						finalVideoPath = dramaPipe.FinalMP4Path
-						if cRes.Cover != "" {
-							finalCoverPath = cRes.Cover
-						}
-						finalVideoMeta = metaStr
-						if dramaPipe.Storyboard != nil && dramaPipe.Storyboard.Title != "" {
-							finalDramaTitle = dramaPipe.Storyboard.Title
-						}
-						mu.Unlock()
-						outText = fmt.Sprintf("### 短剧成片封装完成（真实可播放 MP4）\n- 成片路径：`%s`\n- 运行目录备份：`%s`\n- 海报封面：`%s`\n- 规格参数：%s\n- 镜头数量：%d 个（含运镜动画 + 多角色配音 + 立体声 BGM + 烧录字幕）",
-							displayRelOrAbs(workDir, dramaPipe.FinalMP4Path),
-							displayRelOrAbs(workDir, dramaPipe.RunMP4Path),
-							displayRelOrAbs(workDir, cRes.Cover),
-							metaStr, cRes.Shots)
-						res.Output = fmt.Sprintf("成片 MP4 已生成 (%.1fs · %.2f MB)", cRes.Duration, sizeMB)
+						res.Outputs["exitCode"] = 0
+						outText = msg
+						res.Output = firstLineSummary(msg, 100)
 					}
-				}
-			} else if !useRealAgents || cmdStr == "" || !looksLikeShellCommand(cmdStr) {
-				outText = fmt.Sprintf("工具节点「%s」：%s", n.Label, firstNonEmpty(cmdStr, "完成"))
-				res.Output = outText
-			} else {
-				tctx, tcancel := context.WithTimeout(nctx, 60*time.Second)
-				var cmd *exec.Cmd
-				if runtime.GOOS == "windows" {
-					cmd = exec.CommandContext(tctx, "cmd.exe", "/C", cmdStr)
+				} else if dramaPipe != nil && isDramaMasterTool(workDir, n, cmdStr) {
+					brief, bible, script, storyboard := dramaInputs()
+					if !useRealAgents {
+						_, _ = dramaPipe.RunKeyframesStage(nctx, brief, bible, script, storyboard)
+						aRes, _ := dramaPipe.RunAudioStage(nctx, brief, bible, script, storyboard)
+						res.Outputs["exitCode"] = 0
+						outText = fmt.Sprintf("短剧媒资已就绪（离线单测快速模式）：混音 `%s`、字幕 `%s`。", displayRelOrAbs(workDir, aRes.MasterWAVPath), displayRelOrAbs(workDir, aRes.SRTPath))
+						res.Output = "短剧媒资与字幕准备完成"
+					} else {
+						cRes, cerr := dramaPipe.RunMasterMP4Stage(nctx, brief, bible, script, storyboard)
+						if cerr != nil {
+							stepOK = false
+							stepStatus = "warn"
+							res.Outputs["exitCode"] = 1
+							mu.Lock()
+							nodeMissingEnv[n.ID] = true
+							mu.Unlock()
+							outText = fmt.Sprintf("原生视频编码提示：`%v`\n\n（所有分镜关键帧 PNG、配音 WAV 与 SRT 字幕均已成功保存在 `%s`。）", cerr, displayRelOrAbs(workDir, dramaPipe.AssetsDir))
+							res.Output = "视频编码提示：" + firstLineSummary(cerr.Error(), 80)
+						} else {
+							sizeMB := float64(cRes.SizeBytes) / (1024.0 * 1024.0)
+							metaStr := fmt.Sprintf("9:16 · %d×%d · %dfps H.264+AAC · %.1fs · %.2f MB", cRes.Width, cRes.Height, cRes.FPS, cRes.Duration, sizeMB)
+							mu.Lock()
+							finalVideoPath = dramaPipe.FinalMP4Path
+							if cRes.Cover != "" {
+								finalCoverPath = cRes.Cover
+							}
+							finalVideoMeta = metaStr
+							if dramaPipe.Storyboard != nil && dramaPipe.Storyboard.Title != "" {
+								finalDramaTitle = dramaPipe.Storyboard.Title
+							}
+							mu.Unlock()
+							res.Outputs["exitCode"] = 0
+							outText = fmt.Sprintf("### 短剧成片封装完成（真实可播放 MP4）\n- 成片路径：`%s`\n- 运行目录备份：`%s`\n- 海报封面：`%s`\n- 规格参数：%s\n- 镜头数量：%d 个（含运镜动画 + 多角色配音 + 立体声 BGM + 烧录字幕）",
+								displayRelOrAbs(workDir, dramaPipe.FinalMP4Path),
+								displayRelOrAbs(workDir, dramaPipe.RunMP4Path),
+								displayRelOrAbs(workDir, cRes.Cover),
+								metaStr, cRes.Shots)
+							res.Output = fmt.Sprintf("成片 MP4 已生成 (%.1fs · %.2f MB)", cRes.Duration, sizeMB)
+						}
+					}
 				} else {
-					cmd = exec.CommandContext(tctx, "sh", "-c", cmdStr)
+					res.Outputs["exitCode"] = 0
+					outText = fmt.Sprintf("短剧工具节点「%s」：%s", n.Label, firstNonEmpty(cmdStr, "完成"))
+					res.Output = outText
 				}
-				configureProcessGroup(cmd)
-				if workDir != "" {
-					cmd.Dir = workDir
+
+			case kind == "script":
+				timeoutSec := 30
+				if n.ErrorPolicy != nil && n.ErrorPolicy.TimeoutSec > 0 {
+					timeoutSec = n.ErrorPolicy.TimeoutSec
 				}
-				var outBuf bytes.Buffer
-				cmd.Stdout = &outBuf
-				cmd.Stderr = &outBuf
-				cerr := cmd.Run()
-				tcancel()
-				combined := strings.TrimSpace(outBuf.String())
-				if cerr != nil {
-					stepOK = false
-					missingEnv := isMissingToolOrScriptErr(combined)
-					if missingEnv {
-						stepStatus = "warn"
-						outText = fmt.Sprintf("命令：`%s`\n\n**跳过 / 本地缺少依赖脚本或命令**：\n```text\n%s\n```\n（需先在项目中配置对应脚本或安装本地工具后再执行此渲染步骤）", cmdStr, firstNonEmpty(combined, cerr.Error()))
-						res.Output = fmt.Sprintf("缺少本地脚本/工具，已记录跳过 (%s)", firstLineSummary(firstNonEmpty(combined, cerr.Error()), 80))
-					} else {
-						stepStatus = "warn"
-						outText = fmt.Sprintf("命令：`%s`\n\n**执行返回非零退出码** (`%v`)：\n```text\n%s\n```", cmdStr, cerr, firstNonEmpty(combined, cerr.Error()))
-						res.Output = fmt.Sprintf("命令退出失败：%s", firstLineSummary(firstNonEmpty(combined, cerr.Error()), 80))
-					}
+				perm := resolveNodePermission(n, true, false)
+				sres, serr := s.ExecuteWorkflowScript(nctx, tc, workDir, resolvedInputs, effScope, n.ID, timeoutSec, perm)
+				res.Outputs["exitCode"] = sres.ExitCode
+				res.Outputs["stdout"] = sres.Stdout
+				res.Outputs["stderr"] = sres.Stderr
+				res.Outputs["ok"] = sres.OK
+				if sres.JSON != nil {
+					res.Outputs["json"] = sres.JSON
+				}
+				for k, v := range sres.Fields {
+					res.Outputs[k] = v
+				}
+				outText = fmt.Sprintf("自定义脚本 (%s/%s · exit %d)：\n```text\n%s\n```",
+					firstNonEmpty(tc.ScriptLang, "python"), firstNonEmpty(tc.ScriptSource, "inline"), sres.ExitCode, truncateRunes(firstNonEmpty(sres.Output, sres.Stderr), 4000))
+				res.Output = firstLineSummary(firstNonEmpty(sres.Output, sres.Stderr, "(exit 0)"), 120)
+				if serr != nil {
+					dur := time.Since(nodeStart).Seconds()
+					absF, dispF := writeNodeFile(n, seq, "failed", dur, outText+"\n\nError: "+serr.Error())
+					upsertThreadStep(n, "failed", roleBadge, i18n.L("失败", "Failed"), serr.Error(), absF, false, dur, 0, 0)
 					mu.Lock()
-					nodeMissingEnv[n.ID] = missingEnv
+					nodeOK[n.ID] = false
+					nodeArtifacts = append(nodeArtifacts, WorkflowNodeArtifact{
+						Seq: seq, NodeID: n.ID, Label: n.Label, Type: n.Type,
+						Status: "failed", DurationSec: dur, FilePath: absF, DisplayPath: dispF, Summary: serr.Error(),
+					})
 					mu.Unlock()
+					res.ArtifactPath = absF
+					res.RawText = outText
+					return res, serr
+				}
+
+			case kind == "http":
+				timeoutSec := 30
+				if n.ErrorPolicy != nil && n.ErrorPolicy.TimeoutSec > 0 {
+					timeoutSec = n.ErrorPolicy.TimeoutSec
+				}
+				fields, hText, herr := executeWorkflowHTTPTool(nctx, tc, effScope, n.ID, timeoutSec, cfgSnap.HTTPClient)
+				for k, v := range fields {
+					res.Outputs[k] = v
+				}
+				outText = firstNonEmpty(hText, fmt.Sprintf("HTTP %s %s", tc.Method, tc.URL))
+				res.Output = firstLineSummary(outText, 120)
+				if herr != nil {
+					dur := time.Since(nodeStart).Seconds()
+					absF, dispF := writeNodeFile(n, seq, "failed", dur, outText+"\n\nError: "+herr.Error())
+					upsertThreadStep(n, "failed", roleBadge, i18n.L("失败", "Failed"), herr.Error(), absF, false, dur, 0, 0)
+					mu.Lock()
+					nodeOK[n.ID] = false
+					nodeArtifacts = append(nodeArtifacts, WorkflowNodeArtifact{
+						Seq: seq, NodeID: n.ID, Label: n.Label, Type: n.Type,
+						Status: "failed", DurationSec: dur, FilePath: absF, DisplayPath: dispF, Summary: herr.Error(),
+					})
+					mu.Unlock()
+					res.ArtifactPath = absF
+					res.RawText = outText
+					return res, herr
+				}
+
+			case kind == "sql":
+				fields, sqlOut, serr := executeWorkflowSQLTool(nctx, tc, cfgSnap, effScope, n.ID)
+				for k, v := range fields {
+					res.Outputs[k] = v
+				}
+				outText = firstNonEmpty(sqlOut, tc.SQL)
+				res.Output = firstLineSummary(outText, 120)
+				if serr != nil {
+					dur := time.Since(nodeStart).Seconds()
+					absF, dispF := writeNodeFile(n, seq, "failed", dur, outText+"\n\nError: "+serr.Error())
+					upsertThreadStep(n, "failed", roleBadge, i18n.L("失败", "Failed"), serr.Error(), absF, false, dur, 0, 0)
+					mu.Lock()
+					nodeOK[n.ID] = false
+					nodeArtifacts = append(nodeArtifacts, WorkflowNodeArtifact{
+						Seq: seq, NodeID: n.ID, Label: n.Label, Type: n.Type,
+						Status: "failed", DurationSec: dur, FilePath: absF, DisplayPath: dispF, Summary: serr.Error(),
+					})
+					mu.Unlock()
+					res.ArtifactPath = absF
+					res.RawText = outText
+					return res, serr
+				}
+
+			case kind == "mcp":
+				fields, mcpOut, merr := executeWorkflowMCPTool(nctx, tc, cfgSnap, mcpPool, effScope, n.ID)
+				for k, v := range fields {
+					res.Outputs[k] = v
+				}
+				outText = firstNonEmpty(mcpOut, tc.MCPToolName)
+				res.Output = firstLineSummary(outText, 120)
+				if merr != nil {
+					dur := time.Since(nodeStart).Seconds()
+					absF, dispF := writeNodeFile(n, seq, "failed", dur, outText+"\n\nError: "+merr.Error())
+					upsertThreadStep(n, "failed", roleBadge, i18n.L("失败", "Failed"), merr.Error(), absF, false, dur, 0, 0)
+					mu.Lock()
+					nodeOK[n.ID] = false
+					nodeArtifacts = append(nodeArtifacts, WorkflowNodeArtifact{
+						Seq: seq, NodeID: n.ID, Label: n.Label, Type: n.Type,
+						Status: "failed", DurationSec: dur, FilePath: absF, DisplayPath: dispF, Summary: merr.Error(),
+					})
+					mu.Unlock()
+					res.ArtifactPath = absF
+					res.RawText = outText
+					return res, merr
+				}
+
+			default: // shell
+				renderedCmd := strings.TrimSpace(workflow.RenderTemplate(cmdStr, effScope, n.ID))
+				if !useRealAgents || renderedCmd == "" || !looksLikeShellCommand(renderedCmd) {
+					res.Outputs["exitCode"] = 0
+					res.Outputs["stdout"] = renderedCmd
+					res.Outputs["stderr"] = ""
+					outText = fmt.Sprintf("工具节点「%s」：%s", n.Label, firstNonEmpty(renderedCmd, "完成"))
+					res.Output = outText
 				} else {
-					outText = fmt.Sprintf("命令：`%s`\n\n```text\n%s\n```", cmdStr, firstNonEmpty(combined, "(exit 0, no output)"))
-					res.Output = fmt.Sprintf("命令执行成功：%s", firstLineSummary(firstNonEmpty(combined, cmdStr), 90))
+					timeout := 60 * time.Second
+					if n.ErrorPolicy != nil && n.ErrorPolicy.TimeoutSec > 0 {
+						timeout = time.Duration(n.ErrorPolicy.TimeoutSec) * time.Second
+					}
+					tctx, tcancel := context.WithTimeout(nctx, timeout)
+					var cmd *exec.Cmd
+					if runtime.GOOS == "windows" {
+						cmd = exec.CommandContext(tctx, "cmd.exe", "/C", renderedCmd)
+					} else {
+						cmd = exec.CommandContext(tctx, "sh", "-c", renderedCmd)
+					}
+					configureProcessGroup(cmd)
+					targetDir := workDir
+					if tc != nil && strings.TrimSpace(tc.WorkDir) != "" {
+						wd := strings.TrimSpace(workflow.RenderTemplate(tc.WorkDir, effScope, n.ID))
+						if filepath.IsAbs(wd) {
+							targetDir = wd
+						} else if workDir != "" {
+							targetDir = filepath.Join(workDir, wd)
+						}
+					}
+					if targetDir != "" {
+						if fi, serr := os.Stat(targetDir); serr == nil && fi.IsDir() {
+							cmd.Dir = targetDir
+						}
+					}
+					stdoutBuf := &cappedBuffer{maxBytes: 2 * 1024 * 1024}
+					stderrBuf := &cappedBuffer{maxBytes: 2 * 1024 * 1024}
+					cmd.Stdout = stdoutBuf
+					cmd.Stderr = stderrBuf
+					cerr := cmd.Run()
+					tcancel()
+					stdoutStr := strings.TrimSpace(stdoutBuf.String())
+					stderrStr := strings.TrimSpace(stderrBuf.String())
+					combined := strings.TrimSpace(stdoutStr + "\n" + stderrStr)
+					exitCode := 0
+					if cerr != nil {
+						var exitErr *exec.ExitError
+						if errors.As(cerr, &exitErr) {
+							exitCode = exitErr.ExitCode()
+						} else {
+							exitCode = 1
+						}
+					}
+					res.Outputs["exitCode"] = exitCode
+					res.Outputs["stdout"] = stdoutStr
+					res.Outputs["stderr"] = stderrStr
+					if cerr != nil {
+						stepOK = false
+						res.Outputs["ok"] = false
+						missingEnv := isMissingToolOrScriptErr(combined)
+						if missingEnv {
+							stepStatus = "warn"
+							outText = fmt.Sprintf("命令：`%s`\n\n**跳过 / 本地缺少依赖脚本或命令**：\n```text\n%s\n```\n（需先在项目中配置对应脚本或安装本地工具后再执行此渲染步骤）", renderedCmd, firstNonEmpty(combined, cerr.Error()))
+							res.Output = fmt.Sprintf("缺少本地脚本/工具，已记录跳过 (%s)", firstLineSummary(firstNonEmpty(combined, cerr.Error()), 80))
+						} else {
+							stepStatus = "warn"
+							outText = fmt.Sprintf("命令：`%s`\n\n**执行返回非零退出码** (`%d`)：\n```text\n%s\n```", renderedCmd, exitCode, firstNonEmpty(combined, cerr.Error()))
+							res.Output = fmt.Sprintf("命令退出失败 (%d)：%s", exitCode, firstLineSummary(firstNonEmpty(combined, cerr.Error()), 80))
+						}
+						mu.Lock()
+						nodeMissingEnv[n.ID] = missingEnv
+						mu.Unlock()
+					} else {
+						res.Outputs["ok"] = true
+						outText = fmt.Sprintf("命令：`%s`\n\n```text\n%s\n```", renderedCmd, firstNonEmpty(combined, "(exit 0, no output)"))
+						res.Output = fmt.Sprintf("命令执行成功：%s", firstLineSummary(firstNonEmpty(combined, renderedCmd), 90))
+					}
 				}
 			}
 
 		case "cond":
 			hasLoop := false
-			for _, e := range wf.Edges {
-				if e.From == n.ID && e.Loop {
+			for _, e := range wfSnap.Edges {
+				if e.From == n.ID && e.IsLoop() {
 					hasLoop = true
 					break
 				}
 			}
-			// Check real upstream execution statuses (ignoring missing local media scripts so AI pipelines don't spin infinitely)
-			upstreamFailed := false
+			// Check if any non-ELSE branch has real structured Conditions or RawExpr to evaluate
+			hasRealRules := false
+			for _, br := range n.Branches {
+				if !br.IsElse && (len(br.Conditions) > 0 || strings.TrimSpace(br.RawExpr) != "") {
+					hasRealRules = true
+					break
+				}
+			}
+			hasMissingEnvUpstream := false
 			mu.Lock()
-			for _, e := range wf.Edges {
-				if e.To == n.ID && !e.Loop {
-					if okVal, known := nodeOK[e.From]; known && !okVal && !nodeMissingEnv[e.From] {
-						upstreamFailed = true
-						break
-					}
+			for _, e := range wfSnap.Edges {
+				if e.To == n.ID && !e.IsLoop() && nodeMissingEnv[e.From] {
+					hasMissingEnvUpstream = true
+					break
 				}
 			}
 			mu.Unlock()
-			if !useRealAgents {
+
+			if hasRealRules && !hasMissingEnvUpstream {
+				res.Branch = workflow.EvalConditionBranches(n.Branches, effScope, n.ID)
+				res.Output = fmt.Sprintf("命中分支「%s」", res.Branch)
+			} else if !useRealAgents {
 				if hasLoop && iter == 1 {
 					res.Branch = "no"
 					res.Output = "首次条件未满足 → 沿重试回边再次执行"
@@ -843,23 +1623,96 @@ func (s *AppState) executeWorkflowDAG(
 					res.Branch = "yes"
 					res.Output = "条件判定通过 → 继续下游分支"
 				}
-			} else if upstreamFailed && hasLoop {
-				res.Branch = "no"
-				res.Output = "检测到上游节点失败 → 触发受限返修循环"
 			} else {
-				res.Branch = "yes"
-				res.Output = "上游节点检查通过 → 继续下游分支"
+				upstreamFailed := false
+				mu.Lock()
+				for _, e := range wfSnap.Edges {
+					if e.To == n.ID && !e.IsLoop() {
+						if okVal, known := nodeOK[e.From]; known && !okVal && !nodeMissingEnv[e.From] {
+							upstreamFailed = true
+							break
+						}
+					}
+				}
+				mu.Unlock()
+				if upstreamFailed && hasLoop {
+					res.Branch = "no"
+					res.Output = "检测到上游节点失败 → 触发受限返修循环"
+				} else {
+					res.Branch = "yes"
+					res.Output = "上游节点检查通过 → 继续下游分支"
+				}
 			}
-			outText = fmt.Sprintf("表达式：`%s`\n判定分支：`%s`\n说明：%s", firstNonEmpty(n.Expr, "(default)"), res.Branch, res.Output)
+			outText = fmt.Sprintf("表达式：`%s`\n判定分支：`%s`\n说明：%s", firstNonEmpty(n.Expr, "(branches)"), res.Branch, res.Output)
 
 		case "human":
 			upstream := collectUpstreamContext(n.ID)
-			outText = fmt.Sprintf("人工检查点「%s」：%s\n\n已归档上游全部产物至 `%s/` 供人工审阅，流水线继续完成最终打包汇总。",
-				n.Label, firstNonEmpty(n.Detail, "人工审阅确认"), displayDir)
-			if upstream != "" {
-				outText += "\n\n（上游节点均已输出独立 Markdown 产物文件）"
+			isUserInput := n.HumanKind == "user_input"
+			if opt.InteractiveHuman {
+				var previewImgs []string
+				previewVideo := ""
+				if dramaPipe != nil {
+					if n.HumanKind == "cast_select" && dramaPipe.CastRes != nil {
+						previewImgs = append(previewImgs, dramaPipe.CastRes.CharacterPaths...)
+						previewImgs = append(previewImgs, dramaPipe.CastRes.ScenePaths...)
+					} else if n.HumanKind == "video_review" {
+						vPath, cPath, _, _, _ := execEnv.getFinalMedia()
+						previewVideo = vPath
+						if cPath != "" {
+							previewImgs = append(previewImgs, cPath)
+						}
+					}
+				}
+				waitBadge := i18n.L("待审批", "Waiting")
+				waitHint := firstNonEmpty(n.Detail, "请审阅上游产物后决定批准继续或打回返修")
+				if isUserInput {
+					waitBadge = i18n.L("等待输入", "Waiting")
+					waitHint = firstNonEmpty(n.Detail, "请在下方输入框回复你的内容后继续执行")
+				}
+				upsertThreadStep(n, "wait", roleBadge, waitBadge, waitHint, "", true, 0, 0, 0)
+				previewRefs := BuildWorkflowImageRefs(dramaPipe, previewImgs)
+				dec, herr := s.waitForInteractiveGateWithRefs(nctx, runID, wf.ID, wf.Name, threadIDOf(th), n, firstNonEmpty(n.HumanKind, "approve"), waitHint, upstream, n.InputSchema, hasRevisionLoop(n.ID), previewImgs, previewRefs, previewVideo)
+				if herr != nil {
+					return res, herr
+				}
+				if dec.Canceled {
+					return res, context.Canceled
+				}
+				if isUserInput {
+					res.Outputs["input"] = dec.Feedback
+					res.Outputs["text"] = dec.Feedback
+					res.Outputs["feedback"] = dec.Feedback
+					res.Outputs["approved"] = true
+					res.Outputs["ok"] = true
+					for k, v := range dec.Inputs {
+						res.Outputs[k] = v
+					}
+					res.Output = firstNonEmpty(firstLineSummary(dec.Feedback, 120), "已收到用户输入")
+					outText = fmt.Sprintf("等待用户输入节点「%s」已收到回复：\n\n%s", n.Label, firstNonEmpty(dec.Feedback, "(跳过)"))
+				} else {
+					res.Outputs["approved"] = dec.Approved
+					res.Outputs["feedback"] = dec.Feedback
+					res.Outputs["input"] = dec.Feedback
+					if dec.Approved {
+						res.Output = "人工已批准继续"
+						outText = fmt.Sprintf("人工检查点「%s」：已批准继续。\n备注：%s", n.Label, firstNonEmpty(dec.Feedback, "(无)"))
+					} else {
+						stepOK = false
+						res.Outputs["ok"] = false
+						res.Output = "人工打回：" + firstNonEmpty(dec.Feedback, "要求返修")
+						outText = fmt.Sprintf("人工检查点「%s」：已带反馈打回。\n反馈：%s", n.Label, firstNonEmpty(dec.Feedback, "要求返修"))
+					}
+				}
+			} else {
+				res.Outputs["approved"] = true
+				res.Outputs["input"] = ""
+				outText = fmt.Sprintf("人工检查点「%s」：%s\n\n已归档上游全部产物至 `%s/` 供人工审阅，流水线继续完成最终打包汇总。",
+					n.Label, firstNonEmpty(n.Detail, "人工审阅确认"), displayDir)
+				if upstream != "" {
+					outText += "\n\n（上游节点均已输出独立 Markdown 产物文件）"
+				}
+				res.Output = "人工检查点已记录，产物待审阅"
 			}
-			res.Output = "人工检查点已记录，产物待审阅"
 
 		case "output":
 			mu.Lock()
@@ -867,19 +1720,33 @@ func (s *AppState) executeWorkflowDAG(
 			vPath := finalVideoPath
 			vMeta := finalVideoMeta
 			cPath := finalCoverPath
+			dDir := finalDraftDir
 			mu.Unlock()
 			var outSB strings.Builder
 			outSB.WriteString(fmt.Sprintf("交付节点「%s」：%s\n\n", n.Label, firstNonEmpty(n.Detail, "结果汇总与归档")))
+			if len(resolvedInputs) > 0 {
+				for k, v := range resolvedInputs {
+					res.Outputs[k] = v
+				}
+				if b, err := json.MarshalIndent(resolvedInputs, "", "  "); err == nil {
+					outSB.WriteString("### 结构化输出字段\n```json\n" + string(b) + "\n```\n\n")
+				}
+			}
 			if vPath != "" {
 				outSB.WriteString(fmt.Sprintf("- 🎬 **短剧成片 MP4**：`%s`（%s）\n", displayRelOrAbs(workDir, vPath), vMeta))
 				if cPath != "" {
 					outSB.WriteString(fmt.Sprintf("- 🖼️ **9:16 海报封面**：`%s`\n", displayRelOrAbs(workDir, cPath)))
 				}
 			}
-			outSB.WriteString(fmt.Sprintf("- 累计完成上游节点：%d 个\n- 总执行报告：`%s`\n- 全部节点产物目录：`%s/`", artCount, displayReport, displayDir))
+			if dDir != "" {
+				outSB.WriteString(fmt.Sprintf("- ✂️ **剪映专业版草稿**：`%s`\n", displayRelOrAbs(workDir, dDir)))
+			}
+			outSB.WriteString(fmt.Sprintf("- 累计完成上游节点：%d 个\n- 总执行报告：`%s`\n- 断点续跑文件：`%s`\n- 全部节点产物目录：`%s/`", artCount, displayReport, displayRelOrAbs(workDir, checkpointPath), displayDir))
 			outText = outSB.String()
 			if vPath != "" {
 				res.Output = fmt.Sprintf("短剧成片已交付：%s", filepath.Base(vPath))
+			} else if dDir != "" {
+				res.Output = fmt.Sprintf("已交付剪映草稿与全套产物至 %s", displayDir)
 			} else {
 				res.Output = fmt.Sprintf("产物已归档至 %s", displayDir)
 			}
@@ -887,6 +1754,9 @@ func (s *AppState) executeWorkflowDAG(
 
 		durSec := time.Since(nodeStart).Seconds()
 		absF, dispF := writeNodeFile(n, seq, stepStatus, durSec, outText)
+		res.ArtifactPath = absF
+		res.RawText = outText
+		res.Status = stepStatus
 
 		resultBadge := fmt.Sprintf("%.1fs", durSec)
 		if durSec < 0.1 {
@@ -920,6 +1790,12 @@ func (s *AppState) executeWorkflowDAG(
 				if wf.Nodes[i].ID == ev.NodeID {
 					wf.Nodes[i].Status = ev.Status
 				}
+			}
+			if ev.Status == "loop" && ev.EdgeKey != "" {
+				if s.WfLoopEdgeStatus == nil {
+					s.WfLoopEdgeStatus = map[string]string{}
+				}
+				s.WfLoopEdgeStatus[ev.EdgeKey] = ev.Message
 			}
 			s.WfLogs = append(s.WfLogs, fmt.Sprintf("[%s] %s (%s): %s", time.Now().Format("15:04:05"), ev.NodeID, ev.Status, ev.Message))
 		})
@@ -957,11 +1833,19 @@ func (s *AppState) executeWorkflowDAG(
 	s.dispatchAgentUI(func() {
 		s.WfRunning = false
 		s.WfCancel = nil
+		s.clearPendingHumanGatesForRun(runID)
 		s.WfLastVideoPath = finalVideoPath
+		s.WfLastDraftDir = finalDraftDir
+		s.WfLastCheckpointPath = checkpointPath
 		if proj != nil && proj.DiskBacked {
 			proj.InvalidateDirCache()
 		}
-		if !ok {
+		wasCanceled := errors.Is(runErr, context.Canceled)
+		if !ok && wasCanceled {
+			s.WfLogs = append(s.WfLogs, "[warn] "+i18n.L("工作流已取消", "Workflow canceled"))
+			wf.LastRun = finishedAt.Format("15:04") + " · 已取消"
+			s.Toast("warn", i18n.L("已取消工作流执行", "Workflow run canceled"))
+		} else if !ok {
 			s.WfLogs = append(s.WfLogs, "[error] "+runErr.Error())
 			s.WfLogs = append(s.WfLogs, fmt.Sprintf("[%s] 部分产物与报告已保存至：%s", finishedAt.Format("15:04:05"), displayReport))
 			wf.LastRun = finishedAt.Format("15:04") + " · 失败"
@@ -983,11 +1867,25 @@ func (s *AppState) executeWorkflowDAG(
 			th.Unread = true
 			if ok {
 				th.Status = "done"
+			} else if wasCanceled {
+				th.Status = "idle"
+				th.TimeLabel = i18n.L("已取消", "Canceled")
 			} else {
 				th.Status = "failed"
 				th.LastError = runErr.Error()
 			}
-			if msg := s.findThreadMsg(th, msgID); msg != nil {
+			if len(th.Messages) > 0 && th.Messages[len(th.Messages)-1].Role == "user" {
+				newID := fmt.Sprintf("m_wf_end_%d", time.Now().UnixNano())
+				th.Messages = append(th.Messages, ThreadMessage{
+					ID:        newID,
+					Role:      "agent",
+					Provider:  provID,
+					Model:     modelID,
+					StartedAt: finishedAt,
+				})
+				curMsgID = newID
+			}
+			if msg := s.findThreadMsg(th, curMsgID); msg != nil {
 				msg.DurationSec = float64(durMs) / 1000.0
 				msg.TokensIn += inTokTotal
 				msg.TokensOut += outTokTotal
@@ -1049,22 +1947,24 @@ func (s *AppState) executeWorkflowDAG(
 
 	_ = appendLog
 	return WorkflowRunResult{
-		OK:            ok,
-		Err:           runErr,
-		DurationMs:    durMs,
-		OutputDir:     absDir,
-		DisplayDir:    displayDir,
-		ReportPath:    reportPath,
-		DisplayReport: displayReport,
-		VideoPath:     finalVideoPath,
-		CoverPath:     finalCoverPath,
-		VideoMeta:     finalVideoMeta,
-		ThreadID:      threadIDOf(th),
-		NodeCount:     len(wf.Nodes),
-		NodeFiles:     artsCopy,
-		EditedFiles:   editedCopy,
-		SummaryText:   shortSummary,
-		MarkdownBody:  mdReply,
+		OK:               ok,
+		Err:              runErr,
+		DurationMs:       durMs,
+		OutputDir:        absDir,
+		DisplayDir:       displayDir,
+		ReportPath:       reportPath,
+		DisplayReport:    displayReport,
+		CheckpointPath:   checkpointPath,
+		VideoPath:        finalVideoPath,
+		CoverPath:        finalCoverPath,
+		JianyingDraftDir: finalDraftDir,
+		VideoMeta:        finalVideoMeta,
+		ThreadID:         threadIDOf(th),
+		NodeCount:        len(wf.Nodes),
+		NodeFiles:        artsCopy,
+		EditedFiles:      editedCopy,
+		SummaryText:      shortSummary,
+		MarkdownBody:     mdReply,
 	}
 }
 
@@ -1314,13 +2214,16 @@ func isDramaMasterTool(workDir string, n workflow.Node, cmdStr string) bool {
 	return false
 }
 
-func ensureDramaTextFile(path, content string) error {
+func ensureDramaTextFile(path, content string, runStartedAt time.Time) error {
 	if strings.TrimSpace(content) == "" {
 		return nil
 	}
 	if fi, err := os.Stat(path); err == nil && fi.Size() > 80 {
-		// Keep rich file already written directly by the Agent
-		return nil
+		// Only keep existing file if the Agent freshly wrote it during THIS workflow run;
+		// overwrite stale files left over from earlier stories so new runs never replay old scripts.
+		if !runStartedAt.IsZero() && !fi.ModTime().Before(runStartedAt.Add(-time.Second)) {
+			return nil
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err

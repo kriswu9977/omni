@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,7 +14,9 @@ import (
 
 	"github.com/egoist/mygo/ui/editor"
 
+	"omni/internal/accounts"
 	"omni/internal/agent"
+	"omni/internal/browser"
 	"omni/internal/computeruse"
 	"omni/internal/db"
 	"omni/internal/editorx"
@@ -289,6 +292,8 @@ type MessageBlock struct {
 	SubagentStatus    string // "running" | "done" | "failed" | "canceled"
 	SubagentTokensIn  int64
 	SubagentTokensOut int64
+	// Inline generated media gallery (e.g. character turnaround sheets, scene concepts, shot keyframes)
+	MediaImages []agent.ContextRef
 }
 
 type PlanStep struct {
@@ -1365,16 +1370,53 @@ type AppState struct {
 	WfLogOpen       bool
 	WfLogs           []string
 	WfRunning        bool
-	WfLastRunDir     string
-	WfLastReportPath string
-	WfLastVideoPath  string
-	WfLastThreadID   string
-	WfCancel         context.CancelFunc `json:"-"`
+	WfLastRunDir         string
+	WfLastReportPath     string
+	WfLastVideoPath      string
+	WfLastDraftDir       string
+	WfLastCheckpointPath string
+	WfLastThreadID       string
+	WfCancel             context.CancelFunc `json:"-"`
 	WfShowHub        bool
 	WfReturnView     string
 	WfGalleryOpen    bool
-	WfGalleryCat    string // "" | "aigc" | "dev" | "research"
-	WfGalleryQuery  string
+	WfGalleryCat     string // "" | "aigc" | "dev" | "research"
+	WfGalleryQuery   string
+	// Workflow Studio v2 state
+	WfInspectorTab        string                                                // "config" | "io" | "copilot"
+	WfRunModalOpen        bool                                                  `json:"-"`
+	WfRunModalNodeID      string                                                `json:"-"` // empty = full run; non-empty = single node test
+	WfLastRunInputs       map[string]map[string]string                          `json:"-"` // wfID -> varName -> text value
+	WfNodeSnapshots       map[string]map[string][]workflow.NodeRunSnapshot      `json:"-"` // wfID -> nodeID -> ordered iter snapshots
+	WfSelectedSnapIter    map[string]int                                        `json:"-"` // nodeID -> selected iter index (0-based)
+	WfLoopEdgeStatus      map[string]string                                     `json:"-"` // "from->to" -> live loop badge text
+	WfUndoStacks          map[string]*workflow.WorkflowUndoStack                `json:"-"`
+	WfCopilotMessages     map[string][]WfCopilotMsg                             `json:"-"`
+	WfCopilotInput        string                                                `json:"-"`
+	WfCopilotHubInput     string                                                `json:"-"`
+	WfCopilotBusy         bool                                                  `json:"-"`
+	WfCopilotPreviewMode  bool                                                  `json:"-"`
+	WfCopilotPendingPatch *workflow.WorkflowPatch                               `json:"-"`
+	WfHighlightNodes      map[string]time.Time                                  `json:"-"`
+	WfVarPickerOpen       bool                                                  `json:"-"`
+	WfVarPickerTarget     string                                                `json:"-"` // target field key for inserting {{var}}
+	WfRevision            uint64                                                `json:"-"`
+	WfCachedValRev        uint64                                                `json:"-"`
+	WfCachedValWfID       string                                                `json:"-"`
+	WfCachedValidation    []workflow.ValidationIssue                            `json:"-"`
+	WfCachedVarRev        uint64                                                `json:"-"`
+	WfCachedVarKey        string                                                `json:"-"`
+	WfCachedVars          []workflow.VarGroup                                   `json:"-"`
+	WfRunsMu              sync.Mutex                                            `json:"-"`
+	WfActiveRuns          map[string]context.CancelFunc                         `json:"-"`
+	WfHumanGates          map[string]chan WfHumanDecision                       `json:"-"`
+	WfPendingHuman        *WfPendingHumanGate                                   `json:"-"`
+	WfPendingGates        map[string]*WfPendingHumanGate                        `json:"-"`
+	WfTestHTTPClient      *http.Client                                          `json:"-"`
+	AccountStore          *accounts.Store                                       `json:"-"`
+	BrowserBackend        browser.Backend                                       `json:"-"`
+	wfSaveMu              sync.Mutex                                            `json:"-"`
+	wfSaveTimer           *time.Timer                                           `json:"-"`
 	ExtTab             string // "market" | "skills" | "mcp" | "subagents"
 	ExtSearch          string
 	ExtSelID           string
@@ -2632,11 +2674,13 @@ func (s *AppState) submitComposerWithMode(text string, interruptIfBusy bool) {
 		case "/workflow":
 			finishCmdOnly()
 			if rest != "" {
+				lowRest := strings.ToLower(rest)
 				for _, wf := range s.Workflows {
-					if strings.EqualFold(wf.Name, rest) || strings.HasPrefix(strings.ToLower(rest), strings.ToLower(wf.Name)) {
+					lowName := strings.ToLower(wf.Name)
+					if lowName != "" && (lowRest == lowName || strings.HasPrefix(lowRest, lowName+" ") || strings.HasPrefix(lowRest, lowName+"\t") || strings.HasPrefix(lowRest, lowName+"\n")) {
+						extra := strings.TrimSpace(rest[len(wf.Name):])
 						s.ActiveWfID = wf.ID
-						s.View = "workflows"
-						_ = s.RunWorkflow(wf)
+						s.StartWorkflowInteractive(wf, extra, nil, "chat")
 						return
 					}
 				}
@@ -2687,6 +2731,12 @@ func (s *AppState) submitComposerWithMode(text string, interruptIfBusy bool) {
 		th = s.ActiveThread()
 	}
 	if th == nil {
+		return
+	}
+
+	// Claude-style workflow input waiting: if the active thread has a suspended workflow node waiting
+	// for user input or approval, deliver this message directly to wake the workflow instead of queueing.
+	if s.ResolveThreadWorkflowInput(th, text) {
 		return
 	}
 

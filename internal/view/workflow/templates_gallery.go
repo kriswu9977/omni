@@ -16,7 +16,9 @@ import (
 func templateCategoryLabel(cat string) string {
 	switch cat {
 	case "aigc":
-		return i18n.L("AIGC 与内容创作", "AIGC & Content")
+		return i18n.L("AIGC 与短剧创作", "AIGC & Short Drama")
+	case "ecommerce":
+		return i18n.L("电商自运营", "E-Commerce Ops")
 	case "dev":
 		return i18n.L("研发与工程", "Engineering & DevOps")
 	case "research":
@@ -95,7 +97,7 @@ func renderTemplateGallery(c *ui.Context, p theme.Palette, s *state.AppState) {
 				ui.Text(c, i18n.L("预制工作流模板库", "Workflow Template Gallery")).FontSize(14).FontWeight(600).TextColor(p.Tx).SingleLine()
 				ui.Spacer(c)
 				ui.Box(c).Width(240).Children(func() {
-					widgets.SearchBox(c, p, &s.WfGalleryQuery, i18n.L("搜索模板（如 短剧 / PR / 故障）", "Search templates (e.g. Drama / PR)"), 28)
+					widgets.SearchBox(c, p, &s.WfGalleryQuery, i18n.L("搜索模板（如 短剧 / 电商 / 选品 / PR）", "Search templates (e.g. Drama / E-Com / PR)"), 28)
 				})
 				if widgets.IconBtn(c, p, "x", i18n.L("关闭模板库", "Close Gallery"), 26, p.Tx3, false).Clicked() {
 					s.WfGalleryOpen = false
@@ -109,7 +111,8 @@ func renderTemplateGallery(c *ui.Context, p theme.Palette, s *state.AppState) {
 					id, icon, label string
 				}{
 					{"", "layout-grid", i18n.L("全部模板", "All")},
-					{"aigc", "clapperboard", i18n.L("AIGC 与内容创作", "AIGC & Content")},
+					{"aigc", "clapperboard", i18n.L("AIGC 与短剧", "AIGC & Drama")},
+					{"ecommerce", "shopping-bag", i18n.L("电商自运营", "E-Commerce")},
 					{"dev", "code-xml", i18n.L("研发与工程", "Engineering")},
 					{"research", "monitor", i18n.L("研究与桌面自动化", "Research & Desktop")},
 				}

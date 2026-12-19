@@ -285,8 +285,15 @@ type ToolConfig struct {
 ---
 
 ## 8. 静态校验规则（`internal/workflow/validate.go`）
-- `error`（阻断运行）：非循环环路、HTTP 缺 URL、SQL 缺数据源/SQL、MCP 缺 Server/Tool、Script 缺代码或路径。
-- `warn`（节点角标提示）：缺 Start 节点、孤立节点、悬空变量引用、非 ELSE 分支无条件/未连线、循环体侧向出边/无退出条件、MCP Server 未启用。
+- `error`（阻断运行）：非循环环路、HTTP 缺 URL、SQL 缺数据源/SQL、MCP 缺 Server/Tool、Script 缺代码或路径、循环体内部非尾节点存在离开子图的侧向出边（防并发汇合乱序）。
+- `warn`（节点角标提示）：缺 Start 节点、孤立节点、悬空变量引用、非 ELSE 分支无条件/未连线、循环无退出条件、MCP Server 未启用、节点绑定已删除的 ProviderID。
+
+## 8.5 边界防护与性能约束（工程硬化）
+- **运行态快照隔离**：每次执行深拷贝 `Workflow` 与只读配置快照（Providers/MCP/DBSources），按 `runID` 隔离取消上下文，彻底消除运行期间画布/Copilot 编辑引发的数据竞争。
+- **有界 I/O 与 UI 缓存**：Shell/Script/HTTP 响应统一限流截断（2~4MB capped buffer），`NodeRunSnapshot` UI 展示截断预览、`ValidateWorkflow` 与上游变量列表按图版本号 `wfRevision` 缓存、`SaveWorkflows` 桌面态防抖异步写盘、`WorkflowUndoStack` 排除 `PinnedOutput` 并在交互结束时入栈。
+- **MCP 异步探活与连接池**：`TestMCPServer` 异步执行回写 UI；单次 Workflow Run 内按 `ServerID` 复用 `mcp.ClientPool`，支持 Stdio（shell 分词、忽略非 JSON stdout、Windows `.cmd`/隐藏窗口、进程树清理）、Streamable HTTP 与 HTTP+SSE。
+- **`human` 节点挂起/自动放行协议**：交互式对话/画布模式支持按 `runID+nodeID` 挂起审批并监听 `ctx.Done()` 随时取消；定时任务（`cron`）与无头单测模式自动放行以保障 100% 向后兼容。
+- **安全门禁**：Copilot Patch 严格校验 `APIKeyRef` 命名空间白名单（仅允许 `wf.node.<wfID>.<nodeID>.apikey`）；JSON 负载支持安全转义渲染；SQL 只读校验拦截多语句与 CTE 写操作。
 
 ---
 

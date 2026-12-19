@@ -187,23 +187,157 @@ func AppendFilterSQL(sql, cond string) string {
 // IsWriteSQL reports whether sql starts with a mutating keyword (DML/DDL).
 func IsWriteSQL(sql string) bool {
 	s := strings.TrimSpace(sql)
-	// Strip leading -- comments
-	for strings.HasPrefix(s, "--") {
-		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
-			s = strings.TrimSpace(s[nl+1:])
-		} else {
+	if s == "" {
+		return false
+	}
+	// Strip leading -- line comments and /* ... */ block comments
+	for {
+		s = strings.TrimSpace(s)
+		if strings.HasPrefix(s, "--") {
+			if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+				s = s[nl+1:]
+				continue
+			}
 			return false
 		}
+		if strings.HasPrefix(s, "/*") {
+			if end := strings.Index(s, "*/"); end >= 0 {
+				s = s[end+2:]
+				continue
+			}
+			return false
+		}
+		break
 	}
-	end := strings.IndexFunc(s, unicode.IsSpace)
-	first := s
-	if end > 0 {
-		first = s[:end]
+	// Inspect every semicolon-separated statement (ignoring literals) and mutating keywords inside CTEs
+	stmts := splitSQLStatementsOutsideStrings(s)
+	for _, stmt := range stmts {
+		st := strings.TrimSpace(stmt)
+		if st == "" {
+			continue
+		}
+		end := strings.IndexFunc(st, unicode.IsSpace)
+		first := st
+		if end > 0 {
+			first = st[:end]
+		}
+		switch strings.ToUpper(first) {
+		case "SELECT", "EXPLAIN", "SHOW", "DESCRIBE", "DESC", "PRAGMA":
+			// Read-only statement head
+		case "WITH":
+			// Block data-modifying CTEs (e.g. WITH d AS (DELETE FROM ...))
+			if containsWriteKeywordOutsideStrings(st) {
+				return true
+			}
+		default:
+			if first != "" {
+				return true
+			}
+		}
 	}
-	switch strings.ToUpper(first) {
-	case "SELECT", "WITH", "EXPLAIN", "SHOW", "DESCRIBE", "DESC", "PRAGMA":
+	return false
+}
+
+func splitSQLStatementsOutsideStrings(sql string) []string {
+	var out []string
+	var cur strings.Builder
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(sql); i++ {
+		ch := sql[i]
+		if inSingle {
+			cur.WriteByte(ch)
+			if ch == '\'' {
+				if i+1 < len(sql) && sql[i+1] == '\'' {
+					i++
+					cur.WriteByte(sql[i])
+				} else {
+					inSingle = false
+				}
+			}
+			continue
+		}
+		if inDouble {
+			cur.WriteByte(ch)
+			if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if ch == '\'' {
+			inSingle = true
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == '"' {
+			inDouble = true
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == ';' {
+			out = append(out, cur.String())
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	if cur.Len() > 0 {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+func containsWriteKeywordOutsideStrings(sql string) bool {
+	inSingle := false
+	inDouble := false
+	var word strings.Builder
+	check := func() bool {
+		if word.Len() == 0 {
+			return false
+		}
+		w := strings.ToUpper(word.String())
+		word.Reset()
+		switch w {
+		case "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "TRUNCATE", "CREATE", "REPLACE", "MERGE", "GRANT", "REVOKE":
+			return true
+		}
 		return false
-	default:
-		return first != ""
 	}
+	for i := 0; i < len(sql); i++ {
+		ch := sql[i]
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if ch == '\'' {
+			if check() {
+				return true
+			}
+			inSingle = true
+			continue
+		}
+		if ch == '"' {
+			if check() {
+				return true
+			}
+			inDouble = true
+			continue
+		}
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' {
+			word.WriteByte(ch)
+		} else {
+			if check() {
+				return true
+			}
+		}
+	}
+	return check()
 }

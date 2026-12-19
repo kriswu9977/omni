@@ -173,6 +173,7 @@ func (s *AppState) StartAgentTurn(th *Thread, text string, ctxCopy []agent.Conte
 		SubagentDepth: 0,
 		Subagents:     s.AvailableSubagents(),
 		RunSubagent:   s.RunSubagent,
+		ExternalTools: s.BuildCoordinatorWorkflowTools(th),
 		SystemPrompt:  sysPrompt,
 		History:       history,
 		DeltaHistory:  deltaHistory,
@@ -324,13 +325,17 @@ func (s *AppState) RetryLastTurn(threadID string) {
 }
 
 func (s *AppState) buildAgentDriver(prov *Provider) (drv agent.Driver, actionKind, title, detail string) {
+	return s.buildAgentDriverWithKey(prov, "")
+}
+
+func (s *AppState) buildAgentDriverWithKey(prov *Provider, overrideAPIKey string) (drv agent.Driver, actionKind, title, detail string) {
 	if prov == nil {
 		return nil, "settings",
 			i18n.L("未选择可用的 Agent 接入", "No Agent provider selected"),
 			i18n.L("请在「设置 › 模型与接入」中配置 CLI Agent 或自定义 API。", "Configure a CLI Agent or Custom API in Settings › Models & Providers.")
 	}
-	var apiKey string
-	if prov.Kind == "api" && s.Vault != nil {
+	apiKey := strings.TrimSpace(overrideAPIKey)
+	if apiKey == "" && prov.Kind == "api" && s.Vault != nil {
 		apiKey, _ = s.Vault.Get("provider." + prov.ID)
 	}
 	if s.AgentDriverFactory != nil {
