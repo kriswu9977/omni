@@ -116,7 +116,7 @@ func (s *AppState) ToggleVoiceConversation() {
 	ctrl.ToggleConversation()
 	if wasConv {
 		s.Toast("info", i18n.L("已退出语音对话模式", "Exited voice conversation mode"))
-	} else {
+	} else if ctrl.Status().Mode == voice.ModeConversation {
 		s.Toast("ok", i18n.L("已开启语音对话模式（说话后停顿自动发送，按 Esc 可退出）", "Voice conversation started (pause to send, press Esc to exit)"))
 	}
 }
