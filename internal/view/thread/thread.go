@@ -2539,8 +2539,8 @@ func buildSuggestionsForText(s *state.AppState, open, text string) []suggestEntr
 					active:  isCur,
 					isCmd:   true,
 					onApply: func(st *state.AppState) {
-						st.ActiveProv = prov.ID
-						st.ActiveModel = mod.ID
+						st.SelectAgentProvider(prov.ID)
+						st.SelectModelForActiveAgent(mod.ID)
 						st.Toast("ok", fmt.Sprintf(i18n.L("已切换模型：%s · %s", "Switched model: %s · %s"), prov.Name, mod.Label))
 					},
 				})

@@ -142,6 +142,9 @@ func SettingsPath() string { return filepath.Join(HomeDir(), "settings.json") }
 // ProvidersPath returns ~/.omni/providers.json.
 func ProvidersPath() string { return filepath.Join(HomeDir(), "providers.json") }
 
+// AgentPrefsPath returns ~/.omni/agent_prefs.json (persists active default provider/model/effort).
+func AgentPrefsPath() string { return filepath.Join(HomeDir(), "agent_prefs.json") }
+
 // KeymapPath returns ~/.omni/keymap.json.
 func KeymapPath() string { return filepath.Join(HomeDir(), "keymap.json") }
 

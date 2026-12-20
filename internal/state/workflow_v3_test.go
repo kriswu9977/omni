@@ -451,3 +451,73 @@ func TestInteractiveStartInputAndMidFlowUserInputInThread(t *testing.T) {
 		t.Fatal("expected canceled gate to be removed")
 	}
 }
+
+func TestActiveAgentPrefsPersistenceAndWorkflowModelInheritance(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("OMNI_HOME", home)
+
+	s := NewCleanState()
+	s.Providers = []*Provider{
+		{
+			ID: "claude", Kind: "cli", Name: "Claude Code", Status: "ok",
+			Models: []agent.ModelInfo{{ID: "claude-sonnet-4-6", Label: "Sonnet 4.6"}},
+		},
+		{
+			ID: "antigravity", Kind: "cli", Name: "Antigravity CLI", Status: "ok",
+			Models: []agent.ModelInfo{
+				{ID: "gemini-4-neon", Label: "Gemini Neon"},
+				{ID: "gemini-4-carbon", Label: "Gemini Carbon"},
+			},
+		},
+	}
+	s.LoadActiveAgentPrefs()
+	s.SelectAgentProvider("antigravity")
+	s.SelectModelForActiveAgent("gemini-4-neon")
+
+	// 1. Fresh state reloads persisted ActiveProv/ActiveModel instead of resetting to claude-sonnet-4-6
+	s2 := NewCleanState()
+	s2.Providers = s.Providers
+	s2.LoadActiveAgentPrefs()
+	if s2.ActiveProv != "antigravity" || s2.ActiveModel != "gemini-4-neon" {
+		t.Fatalf("expected persisted antigravity/gemini-4-neon, got %s/%s", s2.ActiveProv, s2.ActiveModel)
+	}
+
+	// 2. Newly created workflow follows global active model dynamically (no frozen sonnet!)
+	wf := s2.CreateWorkflow("ai_short_drama")
+	if wf.Defaults.Provider != "" || wf.Defaults.Model != "" {
+		t.Fatalf("expected new workflow Defaults.Provider/Model blank to follow global default, got %q/%q", wf.Defaults.Provider, wf.Defaults.Model)
+	}
+	pID, mID := s2.ResolveWorkflowDefaultModel(wf, "", "")
+	if pID != "antigravity" || mID != "gemini-4-neon" {
+		t.Fatalf("expected resolved workflow default antigravity/gemini-4-neon, got %s/%s", pID, mID)
+	}
+
+	// 3. Legacy workflow with stale cross-provider Defaults.Model ("claude-sonnet-4-6") and blank Defaults.Provider
+	// automatically falls back to active provider's model (antigravity/gemini-4-neon) instead of sending sonnet!
+	wf.Defaults.Model = "claude-sonnet-4-6"
+	pID, mID = s2.ResolveWorkflowDefaultModel(wf, "", "")
+	if pID != "antigravity" || mID != "gemini-4-neon" {
+		t.Fatalf("expected stale cross-provider default model ignored in favor of active antigravity/gemini-4-neon, got %s/%s", pID, mID)
+	}
+
+	// 4. Explicit workflow Defaults.Provider + Defaults.Model strictly overrides global active model
+	wf.Defaults.Provider = "claude"
+	wf.Defaults.Model = "claude-sonnet-4-6"
+	pID, mID = s2.ResolveWorkflowDefaultModel(wf, "", "")
+	if pID != "claude" || mID != "claude-sonnet-4-6" {
+		t.Fatalf("expected explicit workflow default claude/claude-sonnet-4-6, got %s/%s", pID, mID)
+	}
+
+	// 5. Per-node explicit provider without explicit model does not leak workflow's cross-provider model
+	node := workflow.Node{ID: "n2", Type: "agent", Provider: "antigravity"}
+	np, nm := s2.ResolveWorkflowNodeModel(wf, node, "", "")
+	if np != "antigravity" || nm != "gemini-4-neon" {
+		t.Fatalf("expected node provider override to resolve antigravity/gemini-4-neon, got %s/%s", np, nm)
+	}
+
+	// 6. Settings models.route.chat syncs back into ActiveProv/ActiveModel
+	s2.Settings.Set("models.route.chat", "claude|claude-sonnet-4-6")
+	if s2.ActiveProv != "claude" || s2.ActiveModel != "claude-sonnet-4-6" {
+		t.Fatalf("expected models.route.chat setting to switch active model, got %s/%s", s2.ActiveProv, s2.ActiveModel)
+	}
+}

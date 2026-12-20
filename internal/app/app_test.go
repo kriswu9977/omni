@@ -4435,7 +4435,7 @@ func TestPerformanceSwitchingWorkflowGalleryAndSubagentsUI(t *testing.T) {
 	}
 	a.State.WfZoom = 0.72
 	tt.Frame()
-	if !tt.HasText("AI 短剧全流程制作") || !tt.HasText("总策划与角色清单") || !tt.HasText("角色美术与场景设计") {
+	if !tt.HasText("AI 短剧全流程制作") || !tt.HasText("总策划与分幕时长规划") || !tt.HasText("角色锚点与场景光影设计") {
 		t.Fatalf("expected AI Short Drama workflow rendered on canvas, texts=%v", tt.Texts())
 	}
 	maybeSavePNG(tt, "omni-v19-workflow-ai-short-drama.png")
@@ -4569,7 +4569,7 @@ printf '%%s\n' '{"event":"result","result":{"conversation_id":"agy_wf_followup_9
 	if err != nil {
 		t.Fatalf("expected SUMMARY.md on disk at %s: %v", rec.ReportPath, err)
 	}
-	if !strings.Contains(string(reportBytes), "工作流执行报告") || !strings.Contains(string(reportBytes), "角色美术与场景设计") {
+	if !strings.Contains(string(reportBytes), "工作流执行报告") || !strings.Contains(string(reportBytes), "角色锚点与场景光影设计") {
 		t.Fatalf("unexpected SUMMARY.md contents:\n%s", string(reportBytes))
 	}
 	// Verify per-node .md files were created inside OutputDir
@@ -6746,5 +6746,46 @@ func TestWorkflowCastSheetInlineGalleryAndPreviewUI(t *testing.T) {
 	tt.Frame()
 	if a.State.Modal != state.ModalImagePreview || len(a.State.ImagePreviewList) != 3 {
 		t.Fatalf("expected ModalImagePreview with 3 images, got modal=%v len=%d", a.State.Modal, len(a.State.ImagePreviewList))
+	}
+}
+
+func TestWorkflowSettingsInspectorModelPickerAndTabs(t *testing.T) {
+	a := New()
+	a.State.Providers = []*state.Provider{
+		{
+			ID: "claude", Kind: "cli", Name: "Claude Code", Status: "ok", Color: "#d97757", Letter: "C",
+			Models: []agent.ModelInfo{{ID: "claude-sonnet-4-6", Label: "Sonnet 4.6"}},
+		},
+		{
+			ID: "antigravity", Kind: "cli", Name: "Antigravity CLI", Status: "ok", Color: "#4f8cf7", Letter: "A",
+			Models: []agent.ModelInfo{{ID: "gemini-4-neon", Label: "Gemini Neon"}},
+		},
+	}
+	a.State.SelectAgentProvider("antigravity")
+	a.State.SelectModelForActiveAgent("gemini-4-neon")
+
+	wf := a.State.CreateWorkflow("ai_short_drama")
+	wf.Defaults.Model = "claude-sonnet-4-6" // simulate stale legacy workflow default
+	a.State.View = "workflows"
+	a.State.WfShowHub = false
+	a.State.WfInspectorOpen = true
+	a.State.WfSelectedID = ""
+	a.State.WfSelectedEdge = -1
+	a.State.WfLogOpen = true
+
+	tt := ui.NewTester(a.View, 1320, 840)
+	tt.Frame()
+	for _, want := range []string{"配置", "运行 I/O", "✨ AI 对话", "默认服务商与模型", "最大并发数", "费用上限 ($)", "工作流运行日志"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected workflow inspector/log text %q, got texts=%v", want, tt.Texts())
+		}
+	}
+	// Clicking "跟随全局" clears stale claude-sonnet-4-6 immediately
+	if err := tt.Click("跟随全局"); err != nil {
+		t.Fatalf("click 跟随全局 failed: %v", err)
+	}
+	tt.Frame()
+	if wf.Defaults.Provider != "" || wf.Defaults.Model != "" {
+		t.Fatalf("expected workflow defaults cleared to follow global, got %q/%q", wf.Defaults.Provider, wf.Defaults.Model)
 	}
 }

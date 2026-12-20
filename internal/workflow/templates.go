@@ -39,12 +39,12 @@ func PresetTemplates() []TemplateSpec {
 			Category: "aigc",
 			Icon:     "clapperboard",
 			Color:    "#f08c4a",
-			NameZH:   "AI 短剧全流程制作（含人物定妆与剪映导出）",
-			NameEN:   "AI Short Drama Studio (Cast Sheets, I2V & Jianying)",
-			DescZH:   "完整工业级竖屏短剧流水线：总策划与角色清单 → 角色美术与场景设定 → AI 角色定妆三视图生成 → 人工定妆锁定（不满意可打回）→ 分集剧本与分镜运镜表 → 并发角色一致性关键帧生图 + 多角色情感配音/SFX/ASS → 分镜图生视频(I2V) → 音画一致性 QA 局部重绘循环 → FFmpeg 自动剪辑与剪映草稿导出 → 导演审片 → 多平台草稿箱分发。",
-			DescEN:   "Production-grade vertical short-drama DAG: showrunner brief -> character/scene design -> character turnaround sheets -> human cast lock -> script & storyboard -> reference-guided keyframes + multi-voice TTS/ASS -> I2V video clips -> multimodal QA partial reroll loop -> FFmpeg & Jianying draft export -> director review -> multi-platform draft publishing.",
-			StepsZH:  []string{"题材输入", "角色与场景设计", "定妆照生成", "人工定妆锁定", "剧本与分镜", "关键帧+I2V+配音", "一致性 QA 返修", "FFmpeg+剪映草稿", "审片与多平台分发"},
-			StepsEN:  []string{"Brief", "Cast & Scene Design", "Cast Sheets", "Human Cast Lock", "Script & Shots", "Keyframes+I2V+TTS", "QA Reroll Loop", "FFmpeg+Jianying", "Review & Publish"},
+			NameZH:   "AI 短剧全流程制作（定长多段连贯拼接 · 定妆 · 剪映）",
+			NameEN:   "AI Short Drama Studio (Fixed Duration, Tail-Chained Continuity & Cast Lock)",
+			DescZH:   "支持固定总时长（如 2m / 3m）与 1–15s 分段视频无缝拼接的工业级短剧流水线：总时长与分幕预算 → 角色五官/服饰/道具锚点锁定 → 定妆三视图与人工锁定 → 长剧本与连贯分镜拆解 → 同场次连续关键帧 + 多角色配音/ASS → 尾帧链式接续分段视频 (FLF2V/I2V) → 连贯性/角色一致性/时长偏差 QA 级联返修 → FFmpeg 精确时长校准与无缝拼接 + 剪映草稿。",
+			DescEN:   "Fixed-duration (2m-3m) multi-clip short-drama DAG: episode duration budgeting -> locked character/scene visual anchors -> turnaround sheets & human cast lock -> paced script & 1-15s continuous shot plan -> scene-chained keyframes + multi-voice TTS/ASS -> tail-frame chained FLF2V/I2V clips -> continuity/character/duration QA cascade reroll -> drift-free FFmpeg assembly & Jianying draft.",
+			StepsZH:  []string{"题材与总时长", "人设与锚点锁定", "定妆照人工确认", "长剧本与分段预算", "连续关键帧+配音", "尾帧链式视频渲染", "连贯/角色/时长QA", "无漂移拼接+剪映"},
+			StepsEN:  []string{"Brief & Duration", "Cast Anchors", "Human Cast Lock", "Script & Shot Budget", "Keyframes+TTS", "Tail-Chained Video", "Continuity QA", "Drift-Free Cut+Jianying"},
 			NodeCount:   16,
 			HasParallel: true,
 			HasLoop:     true,
@@ -285,6 +285,9 @@ func InstantiateTemplate(templateID, id, prov, model, effort string) *Workflow {
 		wf := spec.Build(id, prov, model, effort)
 		wf.Category = spec.Category
 		wf.Template = spec.ID
+		if wf.Defaults.Provider == "" && prov != "" {
+			wf.Defaults.Provider = prov
+		}
 		NormalizeWorkflow(wf)
 		return wf
 	}
@@ -295,7 +298,7 @@ func InstantiateTemplate(templateID, id, prov, model, effort string) *Workflow {
 		Category: "dev",
 		Template: "blank",
 		Version:  1,
-		Defaults: Defaults{Model: model, Concurrency: 2, CostCapUSD: 2.0},
+		Defaults: Defaults{Provider: prov, Model: model, Concurrency: 2, CostCapUSD: 2.0},
 		Nodes: []Node{
 			{ID: "n1", Type: "trigger", Label: i18n.L("手动触发", "Manual Trigger"), Icon: "hand", X: 60, Y: 140, Detail: i18n.L("手动点击或由定时任务触发", "Manual run or Cron trigger")},
 			{ID: "n2", Type: "agent", Label: i18n.L("Agent 任务", "Agent Step"), Icon: "bot", X: 340, Y: 140, Provider: prov, Model: model, Effort: effort, SubagentType: "general", Prompt: i18n.L("分析当前项目上下文并执行任务", "Analyze workspace context and execute the task"), Tools: []string{"读文件", "搜索"}},
@@ -308,19 +311,23 @@ func buildAIShortDramaWorkflow(id, prov, model, effort string) *Workflow {
 	return &Workflow{
 		ID:      id,
 		Name:    i18n.L("AI 短剧全流程制作", "AI Short Drama Production"),
-		Desc:    i18n.L("题材输入 → 总策划与角色清单 → 角色美术与场景设定 → AI 定妆三视图 → 人工定妆锁定 → 分集剧本 → 分镜运镜表 → 角色一致性关键帧 + 多角色配音/ASS → 图生视频(I2V) → 音画质检局部返修 → FFmpeg剪辑+剪映草稿 → 导演审片 → 多平台草稿发布", "End-to-end AI short drama workflow with explicit character sheets, human cast lock, reference-guided keyframes, I2V clips, multi-voice TTS+ASS, QA partial reroll loop, FFmpeg+Jianying draft export, and multi-platform draft publishing"),
-		Version: 1,
+		Desc:    i18n.L("题材与总时长(2m/3m) → 分幕时长策划 → 角色锚点与定妆锁定 → 长剧本与 1–15s 分段连贯分镜 → 同场次连续关键帧 + 多角色配音/ASS → 尾帧链式分段视频(FLF2V/I2V) → 连贯性/角色/时长 QA 级联返修 → FFmpeg 无漂移拼接+剪映草稿 → 导演审片 → 多平台分发", "Fixed-duration (2m-3m) AI short drama pipeline with episode duration budgeting, locked cast turnaround sheets, scene-group tail-frame chained FLF2V/I2V multi-clip generation, continuity & character QA cascade reroll, drift-free FFmpeg stitching, and Jianying draft export"),
+		Version: 2,
 		Defaults: Defaults{
+			Provider:    prov,
 			Model:       model,
 			Concurrency: 3,
-			CostCapUSD:  12.0,
+			CostCapUSD:  20.0,
 		},
 		Nodes: []Node{
 			{
-				ID: "n1", Type: "trigger", Label: i18n.L("创意与系列参数输入", "Series & Episode Brief"), Icon: "clapperboard",
-				X: 40, Y: 220, WaitForInput: true, Detail: i18n.L("输入题材、系列 ID、当前集数、9:16 视觉风格与目标分发平台", "Topic, series ID, episode number, 9:16 visual style & target platforms"),
+				ID: "n1", Type: "trigger", Label: i18n.L("创意与总时长规格输入", "Brief, Duration & Continuity Spec"), Icon: "clapperboard",
+				X: 40, Y: 220, WaitForInput: true, Detail: i18n.L("输入故事题材、目标总时长（如 2m / 3m / 150s）、单段视频时长范围（1–15s）与连贯性策略", "Topic, target episode duration (e.g. 2m / 3m / 150s), single clip range (1-15s), continuity mode & style"),
 				InputSchema: []VarField{
-					{Name: "topic", Type: "string", Required: true, Default: "悬疑反转：外卖员意外撞见总裁秘密", Description: "短剧核心题材与剧情设定"},
+					{Name: "topic", Type: "string", Required: true, Default: "悬疑反转：外卖员意外撞见总裁秘密", Description: "短剧核心题材、故事大纲或剧情设定"},
+					{Name: "target_duration", Type: "string", Default: "150s", Description: "目标总时长（如 2m / 2.5m / 3m / 120s / 180s，系统自动按总时长拆段拼接）"},
+					{Name: "clip_duration_range", Type: "string", Default: "5-10s", Description: "单段视频时长范围（严格约束在 1-15s 内，如 5-10s 或 6-12s）"},
+					{Name: "continuity_mode", Type: "string", Default: "tail_chain", Description: "片段连贯模式：tail_chain（同场次尾帧链式接续，推荐）| flf2v | fast_parallel"},
 					{Name: "series_id", Type: "string", Default: "series_01", Description: "连续剧系列标识（用于跨集角色与记忆复用）"},
 					{Name: "episode_no", Type: "number", Default: "1", Description: "当前制作集数"},
 					{Name: "style", Type: "string", Default: "9:16 电影感强冲突", Description: "画面风格与节奏规格"},
@@ -328,24 +335,26 @@ func buildAIShortDramaWorkflow(id, prov, model, effort string) *Workflow {
 				},
 			},
 			{
-				ID: "n2", Type: "agent", Label: i18n.L("总策划与角色清单", "Showrunner & Cast Roster"), Icon: "book-open",
+				ID: "n2", Type: "agent", Label: i18n.L("总策划与分幕时长规划", "Showrunner & Act Duration Plan"), Icon: "book-open",
 				X: 300, Y: 220, Provider: prov, Model: model, Effort: effort, SubagentType: "drama-producer",
-				Prompt: i18n.L("根据输入题材 `{{n1.topic}}`（系列 `{{n1.series_id}}` 第 {{n1.episode_no}} 集，风格 `{{n1.style}}`）设计完整短剧世界观、三幕反转大纲、集末强卡点钩子，以及主要角色清单（姓名、年龄、性格、声线定位）与核心场景清单，写入 `drama/bible.md`。",
-					"Design the short-drama worldbuilding, 3-beat twist arc, cliffhanger hook, main character roster, and core scene locations for {{n1.topic}} (series {{n1.series_id}} ep {{n1.episode_no}}) in drama/bible.md."),
+				Prompt: i18n.L("根据输入题材 `{{n1.topic}}`、目标总时长 `{{n1.target_duration}}`、单段时长窗口 `{{n1.clip_duration_range}}`（系列 `{{n1.series_id}}` 第 {{n1.episode_no}} 集，风格 `{{n1.style}}`）设计完整短剧世界观、4–6 幕精确时长预算表（每幕标注秒数、起止时间、反转节点与集末强悬念卡点，总秒数严格贴合 `{{n1.target_duration}}`），以及主要角色清单（姓名、年龄、外貌特征、固定服装、道具锚点、声线定位）与核心场景清单（尽量控制在 2–4 个可复用主场景以最大化画面连贯性），写入 `drama/bible.md`。",
+					"Design the short-drama worldbuilding, 4-6 act duration budget strictly matching target_duration={{n1.target_duration}} (with single-clip window {{n1.clip_duration_range}}), twist beats, cliffhanger hook, main character roster with fixed appearance/wardrobe anchors, and 2-4 reusable core scenes for {{n1.topic}} in drama/bible.md."),
 				OutputSchema: []VarField{
 					{Name: "title", Type: "string", Description: "短剧剧名"},
 					{Name: "genre", Type: "string", Description: "题材类型"},
 					{Name: "mood", Type: "string", Description: "基调(suspense/romance/ancient/cyber/action)"},
+					{Name: "target_duration_sec", Type: "number", Description: "规划总时长（秒）"},
+					{Name: "act_budget", Type: "array", Description: "分幕时长预算数组"},
 					{Name: "characters", Type: "array", Description: "主要角色清单"},
 					{Name: "scenes", Type: "array", Description: "核心场景清单"},
 				},
 				Tools: []string{"写文件", "读文件"},
 			},
 			{
-				ID: "n3", Type: "agent", Label: i18n.L("角色美术与场景设计", "Character & Scene Art Design"), Icon: "palette",
+				ID: "n3", Type: "agent", Label: i18n.L("角色锚点与场景光影设计", "Character Anchors & Scene Lighting"), Icon: "palette",
 				X: 560, Y: 220, Provider: prov, Model: model, Effort: effort, SubagentType: "character-designer",
-				Prompt: i18n.L("基于 `drama/bible.md` 为每名主角与核心场景设计锁定的视觉资产卡并输出标准 JSON（同步写入 `drama/cast_design.json`）：包含 `characters`（id, name, role, gender, age_range, hair_and_face, costume, appearance_prompt, negative_prompt, voice_profile, color_hex）与 `scenes`（id, name, location, time_of_day, lighting, visual_prompt）。若收到人工修改意见 `{{loop.carry.feedback}}`，必须严格按反馈调整人物造型或服装。",
-					"Design locked character & scene visual asset cards from drama/bible.md and output JSON saved to drama/cast_design.json with characters[] and scenes[]. Apply any human cast feedback from {{loop.carry.feedback}}."),
+				Prompt: i18n.L("基于 `drama/bible.md` 为每名主角与核心场景设计**强一致性视觉资产卡**并输出标准 JSON（同步写入 `drama/cast_design.json`）：\n- `characters` 每项必须包含：`id`, `name`, `role`, `gender_age`, `hair_and_face`（发色/发型/脸型/瞳色等不可漂移的五官锚点）, `costume`（固定主服装与配色）, `distinctive_features`（显著辨识特征，如左眉浅疤/银框眼镜/红绳手链）, `appearance_prompt`（英文高精度外貌提示词）, `negative_prompt`（防止变脸/换装/畸形的反向提示词）, `wardrobe_variants`（不同场次服装字典）, `seed`（固定整数随机种子）, `voice_gender`, `voice_id`, `voice_style`, `color_hex`。\n- `scenes` 每项必须包含：`id`, `name`, `location`, `time_of_day`, `lighting`（固定主光方向、色温与阴影比例）, `env_prompt`（英文无人物空镜场景提示词）。\n若收到人工修改意见 `{{loop.carry.feedback}}`，必须严格按反馈调整人物造型或服装。",
+					"Design strict-consistency character & scene visual asset cards from drama/bible.md and output JSON saved to drama/cast_design.json with characters[](id,name,role,gender_age,hair_and_face,costume,distinctive_features,appearance_prompt,negative_prompt,wardrobe_variants,seed,voice_gender,voice_id,voice_style,color_hex) and scenes[](id,name,location,time_of_day,lighting,env_prompt). Apply any human cast feedback from {{loop.carry.feedback}}."),
 				OutputSchema: []VarField{
 					{Name: "characters", Type: "array", Description: "锁定角色美术设定数组"},
 					{Name: "scenes", Type: "array", Description: "锁定场景美术设定数组"},
@@ -355,7 +364,7 @@ func buildAIShortDramaWorkflow(id, prov, model, effort string) *Workflow {
 			{
 				ID: "n4", Type: "tool", Label: i18n.L("角色定妆三视图与场景图生成", "Generate Cast & Scene Ref Sheets"), Icon: "camera",
 				X: 830, Y: 220,
-				Detail: i18n.L("生成角色定妆参考图与核心场景概念图（锁定人物一致性基准）", "Generate character turnaround reference sheets & scene concept art"),
+				Detail: i18n.L("生成角色定妆三视图与核心场景概念图（锁定全剧人物脸部/服饰与场景光影一致性基准）", "Generate character turnaround reference sheets & scene concept art"),
 				ToolCfg: &ToolConfig{
 					Kind:          "image_gen",
 					MediaProvider: "auto",
@@ -368,32 +377,33 @@ func buildAIShortDramaWorkflow(id, prov, model, effort string) *Workflow {
 			{
 				ID: "n5", Type: "human", HumanKind: "cast_select", Label: i18n.L("人工定妆与人设锁定", "Human Cast & Look Lock"), Icon: "user-check",
 				X: 1100, Y: 220,
-				Detail: i18n.L("审核角色定妆照、服装锚点与场景光影；点击「批准」锁定人设进入编剧分镜，或填写修改意见打回重绘", "Approve character turnaround sheets & scene refs to lock identity, or reject with feedback to revise character design"),
+				Detail: i18n.L("审核角色定妆照、五官/服装锚点与场景光影；点击「批准」锁定人设进入长剧本编剧，或填写修改意见打回重绘", "Approve character turnaround sheets & scene refs to lock identity, or reject with feedback to revise character design"),
 			},
 			{
-				ID: "n6", Type: "agent", Label: i18n.L("分集剧本与台词编剧", "Episode Scriptwriter"), Icon: "file-text",
+				ID: "n6", Type: "agent", Label: i18n.L("长时长分集剧本编剧", "Duration-Paced Episode Scriptwriter"), Icon: "file-text",
 				X: 1370, Y: 220, Provider: prov, Model: model, Effort: effort, SubagentType: "drama-producer",
-				Prompt: i18n.L("读取 `drama/bible.md`、已锁定的 `drama/cast_design.json` 以及前集连续性记忆（若存在 `drama/memory.json`），撰写第 {{n1.episode_no}} 集 60–90 秒竖屏短剧剧本：黄金 3 秒强钩子、每 15 秒一次反转、单句台词 ≤18 字并明确标注说话角色 ID 与情绪，写入 `drama/ep01_script.md`。",
-					"Read drama/bible.md, locked drama/cast_design.json, and prior drama/memory.json to write a 60-90s vertical episode script with a 3s hook, 15s twists, character IDs & emotion cues in drama/ep01_script.md."),
+				Prompt: i18n.L("读取 `drama/bible.md`、已锁定的 `drama/cast_design.json` 以及前集连续性记忆（若存在 `drama/memory.json`），按目标总时长 `{{n1.target_duration}}` 撰写第 {{n1.episode_no}} 集完整竖屏短剧剧本并写入 `drama/ep01_script.md`：\n1. **严格按总时长控节奏与字数**：中文配音语速约 3.8–4.5 字/秒（2 分钟约 450–550 字、3 分钟约 680–820 字），合理预留动作/情绪留白，确保全剧铺满 `{{n1.target_duration}}`；\n2. **连续性优先**：同一场景的戏份尽量集中在连续场次中拍完（减少频繁无意义跳景），每场开头显式标注 `场景ID`、`时间光影`、`出镜角色ID` 与 `服装/道具延续状态`（如「风衣左肩淋湿、右手紧握金属U盘」）；\n3. **强节奏结构**：黄金 3 秒强钩子、每 20–30 秒一次小反转、后半段高潮爆发与集末强卡点；单句台词 ≤22 字并标注说话角色 ID 与情绪。",
+					"Read drama/bible.md, locked drama/cast_design.json, and prior drama/memory.json to write a full vertical episode script strictly paced for target_duration={{n1.target_duration}} (approx 4 chars/sec spoken + visual beats) in drama/ep01_script.md. Group continuous action within the same scene_id and explicitly track wardrobe/prop continuity state per scene."),
 				Tools: []string{"读文件", "写文件"},
 			},
 			{
-				ID: "n7", Type: "agent", Label: i18n.L("分镜导演与运镜表", "Storyboard & Shot Sheet"), Icon: "film",
+				ID: "n7", Type: "agent", Label: i18n.L("分镜导演与多段时长预算表", "Continuity Storyboard & Clip Budget"), Icon: "film",
 				X: 1640, Y: 220, Provider: prov, Model: model, Effort: effort, SubagentType: "plan",
-				Prompt: i18n.L("将 `drama/ep01_script.md` 拆解为 6–10 个紧凑高能镜头，输出标准 JSON 代码块（同步写入 `drama/ep01_storyboard.json`），字段：title, episode, genre, mood, outro_line, shots:[{id, title, scene_id, character_ids, speaker_id, speaker, emotion, framing, camera_move, duration_sec, visual_prompt, dialogue, sfx_cues, transition}]。必须精确引用 `drama/cast_design.json` 中的角色与场景 ID。",
-					"Break drama/ep01_script.md into 6-10 punchy shots JSON (saved to drama/ep01_storyboard.json) binding scene_id, character_ids, speaker_id, emotion, sfx_cues, camera_move, visual_prompt, dialogue, duration_sec."),
+				Prompt: i18n.L("将 `drama/ep01_script.md` 拆解为可直接分段生成并无缝拼接的长视频分镜表，输出标准 JSON 代码块并同步写入 `drama/ep01_storyboard.json`：\n1. **严格总时长与单段时长约束**：\n   - 全部镜头的 `duration_sec` 之和必须贴合目标总时长 `{{n1.target_duration}}`（偏差不超过 ±8%，如 2m=120s 约 16–22 镜，3m=180s 约 24–32 镜）；\n   - **每一镜的 `duration_sec` 必须严格落在 `{{n1.clip_duration_range}}`（绝不超过 15 秒）**；长动作或长对白拆成多个连续子镜头衔接。\n2. **片段连贯性设计（核心）**：\n   - 同一连续场次共用同一个 `scene_group`（如 `sg_01`, `sg_02`）；\n   - 同场次连续动作/对话接续镜头设为 `continuity_mode: \"chain_tail\"`（将自动抽取上一镜真实尾帧作为本镜首帧衔接）与 `transition: \"cut\"`，并填写 `end_frame_prompt` 描述本镜结束时的角色姿态与镜头落点以便下一镜无缝接续；\n   - 同场次正反打切镜设为 `continuity_mode: \"cut_same_scene\"`；跨场景切场设为 `continuity_mode: \"scene_switch\"` 与 `transition: \"fade\"`。\n3. **角色一致性绑定**：每镜必须精确填写 `scene_id`、`character_ids`（引用 `cast_design.json`）、`wardrobe_state`（延续上一镜服装与手持道具状态）、`lighting_anchor`（主光方向/色温），以及 `visual_prompt`（中英结合，强调动作衔接与角色外貌特征）。\nJSON 字段：`title, episode, genre, mood, target_duration_sec, outro_line, shots:[{id, title, scene_id, scene_group, continuity_mode, character_ids, wardrobe_state, lighting_anchor, speaker_id, speaker, emotion, framing, camera_move, duration_sec, visual_prompt, end_frame_prompt, dialogue, sfx_cues, transition}]`。",
+					"Break drama/ep01_script.md into a multi-segment continuity storyboard JSON saved to drama/ep01_storyboard.json. Total duration MUST match target_duration={{n1.target_duration}} (+/-8%), and EVERY shot duration_sec MUST fit inside {{n1.clip_duration_range}} (never >15s). Group continuous same-scene shots under the same scene_group with continuity_mode=chain_tail (tail-frame chaining), cut_same_scene, or scene_switch, and include character_ids, wardrobe_state, lighting_anchor, and end_frame_prompt."),
 				OutputSchema: []VarField{
 					{Name: "title", Type: "string", Description: "短剧剧名"},
 					{Name: "episode", Type: "number", Description: "集数"},
-					{Name: "shots", Type: "array", Description: "绑定角色/场景 ID 的分镜数组"},
+					{Name: "target_duration_sec", Type: "number", Description: "目标总时长（秒）"},
+					{Name: "shots", Type: "array", Description: "含 scene_group/continuity_mode/duration_sec 的连贯分镜数组"},
 				},
 				Tools: []string{"读文件", "写文件"},
 			},
 			// Parallel visual (n8 -> n10) and audio (n9) production tier
 			{
-				ID: "n8", Type: "tool", Label: i18n.L("角色一致性分镜关键帧生图", "Ref-Guided Shot Keyframes"), Icon: "image",
+				ID: "n8", Type: "tool", Label: i18n.L("连续场景与角色一致性关键帧", "Scene-Chained & Cast-Locked Keyframes"), Icon: "image",
 				X: 1930, Y: 110,
-				Detail: i18n.L("绑定定妆参考图按镜头并发生成 9:16 关键帧；返修循环仅重绘失败镜头", "Generate 9:16 shot keyframes with locked character/scene ref images; partial reroll on QA retry"),
+				Detail: i18n.L("按场次组生成 9:16 关键帧：绑定锁定定妆三视图 + 场景概念图 + 同场次上一镜关键帧，保证脸部/服装/光影连贯", "Generate 9:16 keyframes grouped by scene_group, binding locked character sheets + scene concept + prior same-scene keyframe for continuity"),
 				ToolCfg: &ToolConfig{
 					Kind:          "image_gen",
 					MediaProvider: "auto",
@@ -412,7 +422,7 @@ func buildAIShortDramaWorkflow(id, prov, model, effort string) *Workflow {
 			{
 				ID: "n9", Type: "tool", Label: i18n.L("多角色情感配音 + SFX + 字幕", "Multi-Voice TTS, BGM & ASS"), Icon: "headphones",
 				X: 1930, Y: 330,
-				Detail: i18n.L("按角色锁定声线合成多角色配音、自动闪避 BGM，并生成 SRT 与爆款花字 ASS 字幕", "Synthesize per-character TTS voices, ducked BGM mix, SRT & stylized ASS subtitles"),
+				Detail: i18n.L("按角色锁定声线合成多角色配音、对齐总时长节奏、避开尾帧接续点突兀音效，生成 SRT 与 ASS 花字字幕", "Synthesize per-character TTS voices aligned to episode duration budget, ducked BGM mix, SRT & ASS subtitles"),
 				ToolCfg: &ToolConfig{
 					Kind:          "tts_audio",
 					BGMMood:       "auto",
@@ -422,13 +432,13 @@ func buildAIShortDramaWorkflow(id, prov, model, effort string) *Workflow {
 				},
 			},
 			{
-				ID: "n10", Type: "tool", Label: i18n.L("分镜图生视频 (I2V) 渲染", "Shot Image-to-Video (I2V)"), Icon: "video",
+				ID: "n10", Type: "tool", Label: i18n.L("尾帧链式分段视频渲染 (FLF2V/I2V)", "Tail-Chained Multi-Clip Video (FLF2V/I2V)"), Icon: "video",
 				X: 2220, Y: 110,
-				Detail: i18n.L("基于已生成关键帧调用可灵/即梦 I2V 接口（或本地 FFmpeg 运镜兜底）生成逐镜头动态视频片段", "Generate dynamic per-shot video clips from keyframes via Kling/Jimeng I2V API or local FFmpeg ZoomPan fallback"),
+				Detail: i18n.L("按场景分组并行、组内串行：自动抽取上一镜真实尾帧作为下一镜首帧（FLF2V 首尾帧接续），全量透传定妆参考图与服装锚点，生成多段 1–15s 视频", "Parallel across scene groups, sequential within each scene: extracts previous clip tail frame as next clip first frame (FLF2V) with locked character refs for 1-15s clips"),
 				ToolCfg: &ToolConfig{
 					Kind:          "video_gen",
 					MediaProvider: "auto",
-					VideoMode:     "i2v",
+					VideoMode:     "flf2v",
 					AsyncPollSec:  5,
 					FirstFrame:    "{{n8.keyframes}}",
 				},
@@ -440,14 +450,17 @@ func buildAIShortDramaWorkflow(id, prov, model, effort string) *Workflow {
 				},
 			},
 			{
-				ID: "n11", Type: "agent", Label: i18n.L("多模态音画一致性 QA 审查", "Multimodal Consistency QA"), Icon: "scan-search",
+				ID: "n11", Type: "agent", Label: i18n.L("连贯性/角色一致性/时长 QA", "Continuity, Cast & Duration QA"), Icon: "scan-search",
 				X: 2500, Y: 220, Provider: prov, Model: model, Effort: "中", SubagentType: "media-qa",
-				Prompt: i18n.L("核查关键帧、I2V 视频片段、多角色配音与字幕时长匹配度，并扫描台词/字幕违禁词。输出标准 JSON：`ok`(bool)、`score`(0-100)、`failed_shot_ids`(需局部重绘的镜头 ID 数组)、`failed_shot_count`(int) 与修改建议。",
-					"Audit keyframe/clip character consistency, audio-subtitle sync, and compliance. Output JSON with ok, score, failed_shot_ids[], failed_shot_count, and notes."),
+				Prompt: i18n.L("重点审查 4 项核心指标：\n1. **视频连贯性 (`continuity_score`)**：检查同场次相邻片段的尾帧→首帧衔接、镜头运动方向、人物站位与光影色温是否连贯无跳变；\n2. **角色一致性 (`character_consistency_score`)**：核对所有镜头人物五官、发型、固定服装与道具状态是否严格忠于 `drama/cast_design.json`；\n3. **总时长达标度 (`duration_deviation_pct`)**：比对当前所有片段累计时长与目标总时长 `{{n1.target_duration}}` 是否在 ±10% 以内，且无单段超 15s；\n4. **音画字幕同步与合规**：检查对白时长匹配与违禁词。\n输出标准 JSON：`ok`(bool)、`score`(0-100)、`continuity_score`(0-100)、`character_consistency_score`(0-100)、`duration_deviation_pct`(number)、`failed_shot_ids`(需局部返修的镜头 ID 数组，系统将自动级联重绘同场次后续链式镜头)、`failed_shot_count`(int) 与修改建议。",
+					"Audit 4 key quality gates: clip-to-clip visual continuity (continuity_score), character face/costume consistency against drama/cast_design.json (character_consistency_score), total duration match vs target_duration={{n1.target_duration}} within +/-10% (duration_deviation_pct), and audio-subtitle sync. Output JSON with ok, score, continuity_score, character_consistency_score, duration_deviation_pct, failed_shot_ids[], failed_shot_count, and notes."),
 				OutputSchema: []VarField{
 					{Name: "ok", Type: "boolean", Description: "质检是否通过"},
-					{Name: "score", Type: "number", Description: "一致性综合评分(0-100)"},
-					{Name: "failed_shot_ids", Type: "array", Description: "需局部重绘的镜头 ID 列表"},
+					{Name: "score", Type: "number", Description: "综合评分(0-100)"},
+					{Name: "continuity_score", Type: "number", Description: "片段连贯性评分(0-100)"},
+					{Name: "character_consistency_score", Type: "number", Description: "角色一致性评分(0-100)"},
+					{Name: "duration_deviation_pct", Type: "number", Description: "总时长偏差百分比"},
+					{Name: "failed_shot_ids", Type: "array", Description: "需级联局部重绘的镜头 ID 列表"},
 					{Name: "failed_shot_count", Type: "number", Description: "不合格镜头数量"},
 				},
 				Tools: []string{"读文件", "剪辑", "合规"},
@@ -465,13 +478,13 @@ func buildAIShortDramaWorkflow(id, prov, model, effort string) *Workflow {
 						},
 						RawExpr: "{{n11.ok}} && {{n10.ok}} && {{n9.ok}}",
 					},
-					{ID: "no", Label: i18n.L("局部返修重绘", "Partial Reroll"), IsElse: true},
+					{ID: "no", Label: i18n.L("局部级联返修", "Cascade Partial Reroll"), IsElse: true},
 				},
 			},
 			{
-				ID: "n13", Type: "tool", Label: i18n.L("FFmpeg 自动剪辑 + 剪映草稿", "FFmpeg Cut & Jianying Draft"), Icon: "scissors",
+				ID: "n13", Type: "tool", Label: i18n.L("FFmpeg 时长校准长视频拼接 + 剪映", "FFmpeg Drift-Free Stitch & Jianying"), Icon: "scissors",
 				X: 3040, Y: 220,
-				Detail: i18n.L("多轨拼装 1080×1920 成片、烧录 ASS 花字字幕，并同步导出可二次精修的剪映草稿与跨集记忆 memory.json", "Assemble 1080x1920 MP4 via FFmpeg with burned ASS subtitles, export editable Jianying draft & episode memory.json"),
+				Detail: i18n.L("逐段探测并精准对齐目标/配音时长（消除多段累计音画漂移），同场次帧精确无缝拼接、跨场次平滑淡化转场，烧录 ASS 花字并导出剪映草稿", "Probe and align every clip's duration drift-free, stitch chain_tail seamlessly with xfade on scene switches, burn ASS subtitles & export Jianying draft"),
 				ToolCfg: &ToolConfig{
 					Kind:           "video_edit",
 					EditEngine:     "auto",
@@ -484,7 +497,7 @@ func buildAIShortDramaWorkflow(id, prov, model, effort string) *Workflow {
 			{
 				ID: "n14", Type: "human", HumanKind: "video_review", Label: i18n.L("导演人工审片确认", "Director Final Cut Review"), Icon: "user-check",
 				X: 3320, Y: 220,
-				Detail: i18n.L("预览最终 9:16 成片与剪映草稿，确认画质、口型与卡点节奏后进入多平台分发（打回可重新剪辑）", "Preview final 9:16 MP4 and Jianying draft before multi-platform distribution"),
+				Detail: i18n.L("预览拼接完成的 2–3 分钟 9:16 长视频成片与剪映草稿，确认总时长、片段连贯性与角色一致性后进入分发", "Preview assembled long-form 9:16 MP4 and Jianying draft to verify duration, continuity, and cast consistency"),
 			},
 			{
 				ID: "n15", Type: "tool", Label: i18n.L("多平台草稿箱分发", "Multi-Platform Draft Publish"), Icon: "send",
@@ -499,9 +512,9 @@ func buildAIShortDramaWorkflow(id, prov, model, effort string) *Workflow {
 				},
 			},
 			{
-				ID: "n16", Type: "output", Label: i18n.L("成片归档与宣发交付", "Final Delivery & Distribution Kit"), Icon: "bell",
+				ID: "n16", Type: "output", Label: i18n.L("长视频成片归档与宣发交付", "Final Delivery & Distribution Kit"), Icon: "bell",
 				X: 3860, Y: 220,
-				Detail: i18n.L("交付 9:16 成片 MP4、角色定妆集、剪映草稿目录、ASS/SRT 字幕与跨集记忆文件", "Deliver playable 9:16 MP4, cast sheets, Jianying draft directory, ASS/SRT subtitles & episode memory"),
+				Detail: i18n.L("交付定长拼接后的 9:16 完整成片 MP4、角色定妆集、各分段视频/尾帧资产、剪映草稿目录、ASS/SRT 字幕与跨集记忆文件", "Deliver assembled fixed-duration 9:16 MP4, cast turnaround sheets, segment clips & tail frames, Jianying draft directory, ASS/SRT subtitles & episode memory"),
 			},
 		},
 		Edges: []Edge{

@@ -153,6 +153,95 @@ func FFmpegExtractFrames(ctx context.Context, videoPath, outDir string, interval
 	return matches, nil
 }
 
+// FFmpegExtractLastFrame extracts the final rendered frame of videoPath into outPNG so the
+// next continuous shot in the same scene group can chain directly from it (tail-frame continuity).
+func FFmpegExtractLastFrame(ctx context.Context, videoPath, outPNG string) error {
+	info := DiscoverFFmpeg()
+	if !info.Available {
+		return fmt.Errorf("未检测到 ffmpeg，无法抽取尾帧")
+	}
+	if _, err := os.Stat(videoPath); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(outPNG), 0o755); err != nil {
+		return err
+	}
+	runExtract := func(args ...string) error {
+		fctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(fctx, info.FFmpegPath, args...)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("%v (%s)", err, firstLineErr(stderr.String()))
+		}
+		fi, err := os.Stat(outPNG)
+		if err != nil || fi.Size() < 256 {
+			return fmt.Errorf("extracted tail frame is empty")
+		}
+		return nil
+	}
+	// Primary: fast reverse-seek near EOF to grab exact last frame
+	if err := runExtract("-y", "-sseof", "-0.12", "-i", videoPath, "-update", "1", "-frames:v", "1", outPNG); err == nil {
+		return nil
+	}
+	// Fallback for ultra-short clips (<0.12s): grab first/only frame
+	return runExtract("-y", "-i", videoPath, "-update", "1", "-frames:v", "1", outPNG)
+}
+
+// FFmpegRenderFLFClip renders a smooth 9:16 H.264 clip transitioning continuously from firstImg
+// (e.g. previous clip's tail frame) into lastImg (target shot keyframe) with subtle camera motion.
+func FFmpegRenderFLFClip(ctx context.Context, firstImg, lastImg, outClipPath, cameraMove string, durSec float64, w, h, fps int) error {
+	info := DiscoverFFmpeg()
+	if !info.Available {
+		return fmt.Errorf("未检测到 ffmpeg")
+	}
+	if w <= 0 {
+		w = 720
+	}
+	if h <= 0 {
+		h = 1280
+	}
+	if fps <= 0 {
+		fps = 24
+	}
+	if durSec <= 0.8 {
+		durSec = 4.0
+	}
+	if err := os.MkdirAll(filepath.Dir(outClipPath), 0o755); err != nil {
+		return err
+	}
+	fadeDur := math.Min(0.65, durSec*0.32)
+	offset := math.Max(0.15, durSec*0.42-fadeDur*0.5)
+	firstDur := offset + fadeDur + 0.1
+	secondDur := math.Max(0.5, durSec-offset+0.1)
+
+	scaleCrop := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,fps=%d,format=yuv420p,setsar=1", w, h, w, h, fps)
+	filter := fmt.Sprintf(
+		"[0:v]%s,trim=duration=%.3f,setpts=PTS-STARTPTS[v0];[1:v]%s,trim=duration=%.3f,setpts=PTS-STARTPTS[v1];[v0][v1]xfade=transition=fade:duration=%.3f:offset=%.3f,trim=duration=%.3f,setpts=PTS-STARTPTS[vout]",
+		scaleCrop, firstDur, scaleCrop, secondDur, fadeDur, offset, durSec,
+	)
+	cctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, info.FFmpegPath,
+		"-y",
+		"-loop", "1", "-t", fmt.Sprintf("%.3f", firstDur), "-i", firstImg,
+		"-loop", "1", "-t", fmt.Sprintf("%.3f", secondDur), "-i", lastImg,
+		"-filter_complex", filter,
+		"-map", "[vout]",
+		"-t", fmt.Sprintf("%.3f", durSec),
+		"-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "22",
+		"-an", outClipPath,
+	)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		// Fall back cleanly to standard single-frame zoompan on firstImg
+		return FFmpegRenderShotClip(ctx, firstImg, outClipPath, cameraMove, durSec, w, h, fps)
+	}
+	return nil
+}
+
 // WriteASS writes a stylized ASS subtitle file suitable for Douyin / Reels / TikTok short dramas
 // with bold pop styling, speaker prefix, dark outline/shadow, and vertical safe-zone margin.
 func WriteASS(path string, sb *DramaStoryboard, style string) error {
@@ -316,56 +405,97 @@ func FFmpegAssembleDrama(ctx context.Context, sb *DramaStoryboard, outMP4, subti
 	}
 	defer os.RemoveAll(tmpDir)
 
-	var clipPaths []string
+	var segs []assembledSeg
 	totalDur := 0.0
-	for i, sh := range sb.Shots {
+	for i := range sb.Shots {
+		sh := &sb.Shots[i]
 		dur := sh.DurationSec
 		if dur <= 0.5 {
-			dur = 3.5
+			dur = 4.0
 		}
-		totalDur += dur
 		if sh.VideoClipPath != "" {
 			if fi, serr := os.Stat(sh.VideoClipPath); serr == nil && fi.Size() > 1024 {
-				// Normalize clip geometry/fps into uniform ts/mp4 segment
-				normPath := filepath.Join(tmpDir, fmt.Sprintf("seg_%02d.mp4", i+1))
+				// Probe actual clip duration and reconcile drift-free to exact target duration `dur`
+				normPath := filepath.Join(tmpDir, fmt.Sprintf("seg_%03d.mp4", i+1))
+				vf := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,fps=%d,setsar=1", w, h, w, h, fps)
+				if pr, perr := FFmpegProbe(ctx, sh.VideoClipPath); perr == nil && pr.DurationSec > 0.1 {
+					sh.ActualDurSec = math.Round(pr.DurationSec*100) / 100
+					if pr.DurationSec < dur-0.06 {
+						if pr.DurationSec >= dur*0.90 {
+							// Subtle imperceptible tempo stretch (<= 1.11x) to match audio/timeline cleanly
+							factor := dur / pr.DurationSec
+							vf += fmt.Sprintf(",setpts=%.4f*PTS", factor)
+						} else {
+							// Pad remaining duration smoothly using cloned last frame so audio never drifts
+							pad := dur - pr.DurationSec + 0.15
+							vf += fmt.Sprintf(",tpad=stop_mode=clone:stop_duration=%.3f", pad)
+						}
+					}
+				}
 				nctx, ncancel := context.WithTimeout(ctx, 60*time.Second)
 				ncmd := exec.CommandContext(nctx, info.FFmpegPath,
 					"-y", "-i", sh.VideoClipPath,
-					"-t", fmt.Sprintf("%.2f", dur),
-					"-vf", fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,fps=%d", w, h, w, h, fps),
-					"-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-an", normPath,
+					"-t", fmt.Sprintf("%.3f", dur),
+					"-vf", vf,
+					"-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "21", "-an", normPath,
 				)
 				nerr := ncmd.Run()
 				ncancel()
 				if nerr == nil {
-					clipPaths = append(clipPaths, normPath)
+					segs = append(segs, assembledSeg{path: normPath, dur: dur, transition: sh.Transition, contMode: sh.ContinuityMode})
+					totalDur += dur
 					continue
 				}
 			}
 		}
 		if sh.KeyframePath != "" {
-			segPath := filepath.Join(tmpDir, fmt.Sprintf("seg_%02d.mp4", i+1))
+			segPath := filepath.Join(tmpDir, fmt.Sprintf("seg_%03d.mp4", i+1))
 			if err := FFmpegRenderShotClip(ctx, sh.KeyframePath, segPath, sh.CameraMove, dur, w, h, fps); err != nil {
 				return ComposerResult{}, fmt.Errorf("shot %s render: %w", sh.ID, err)
 			}
-			clipPaths = append(clipPaths, segPath)
+			sh.ActualDurSec = dur
+			segs = append(segs, assembledSeg{path: segPath, dur: dur, transition: sh.Transition, contMode: sh.ContinuityMode})
+			totalDur += dur
 		}
 	}
-	if len(clipPaths) == 0 {
+	if len(segs) == 0 {
 		return ComposerResult{}, fmt.Errorf("no valid shot video clips or keyframes to assemble")
 	}
 
-	concatList := filepath.Join(tmpDir, "concat.txt")
-	var clSB strings.Builder
-	for _, cp := range clipPaths {
-		escaped := strings.ReplaceAll(filepath.ToSlash(cp), "'", `'\''`)
-		clSB.WriteString(fmt.Sprintf("file '%s'\n", escaped))
+	// Stitch segments: use smooth xfade only on scene_switch transitions when segment count is moderate,
+	// keeping frame-accurate cuts on chain_tail continuations, with automatic concat demuxer fallback.
+	stitchedVideo := filepath.Join(tmpDir, "stitched.mp4")
+	hasSceneSwitchFade := false
+	for idx := 1; idx < len(segs); idx++ {
+		if segs[idx].contMode == "scene_switch" && (segs[idx].transition == "fade" || segs[idx].transition == "dissolve" || segs[idx].transition == "flash") {
+			hasSceneSwitchFade = true
+			break
+		}
 	}
-	if err := os.WriteFile(concatList, []byte(clSB.String()), 0o644); err != nil {
-		return ComposerResult{}, err
+	usedXfade := false
+	if hasSceneSwitchFade && len(segs) >= 2 && len(segs) <= 36 {
+		if err := ffmpegStitchWithTransitions(ctx, info.FFmpegPath, segs, stitchedVideo); err == nil {
+			usedXfade = true
+		}
 	}
 
-	args := []string{"-y", "-f", "concat", "-safe", "0", "-i", concatList}
+	var baseInputArgs []string
+	if usedXfade {
+		baseInputArgs = []string{"-y", "-i", stitchedVideo}
+	} else {
+		concatList := filepath.Join(tmpDir, "concat.txt")
+		var clSB strings.Builder
+		for _, sg := range segs {
+			escaped := strings.ReplaceAll(filepath.ToSlash(sg.path), "'", `'\''`)
+			clSB.WriteString(fmt.Sprintf("file '%s'\n", escaped))
+		}
+		if err := os.WriteFile(concatList, []byte(clSB.String()), 0o644); err != nil {
+			return ComposerResult{}, err
+		}
+		baseInputArgs = []string{"-y", "-f", "concat", "-safe", "0", "-i", concatList}
+	}
+
+	args := baseInputArgs
 	hasAudio := false
 	if sb.MasterAudio != "" {
 		if fi, serr := os.Stat(sb.MasterAudio); serr == nil && fi.Size() > 44 {
@@ -405,7 +535,7 @@ func FFmpegAssembleDrama(ctx context.Context, sb *DramaStoryboard, outMP4, subti
 			runArgs = append(runArgs, "-an")
 		}
 		runArgs = append(runArgs, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "21", "-movflags", "+faststart", outMP4)
-		ectx, ecancel := context.WithTimeout(ctx, 180*time.Second)
+		ectx, ecancel := context.WithTimeout(ctx, 240*time.Second)
 		defer ecancel()
 		cmd := exec.CommandContext(ectx, info.FFmpegPath, runArgs...)
 		var stderr bytes.Buffer
@@ -427,17 +557,90 @@ func FFmpegAssembleDrama(ctx context.Context, sb *DramaStoryboard, outMP4, subti
 	if err != nil {
 		return ComposerResult{}, err
 	}
+	actualDur := totalDur
+	if pr, perr := FFmpegProbe(ctx, outMP4); perr == nil && pr.DurationSec > 0.1 {
+		actualDur = math.Round(pr.DurationSec*10) / 10
+	}
+	sb.ActualDurationSec = actualDur
 	return ComposerResult{
 		OK:        true,
 		Output:    outMP4,
 		Cover:     sb.CoverPNG,
-		Duration:  totalDur,
+		Duration:  actualDur,
 		SizeBytes: fi.Size(),
 		Width:     w,
 		Height:    h,
 		FPS:       fps,
 		Shots:     len(sb.Shots),
 	}, nil
+}
+
+type assembledSeg struct {
+	path       string
+	dur        float64
+	transition string
+	contMode   string
+}
+
+// ffmpegStitchWithTransitions joins normalized segments into a single H.264 stream,
+// applying smooth xfade transitions only on scene_switch boundaries while keeping
+// frame-accurate cuts on chain_tail continuations.
+func ffmpegStitchWithTransitions(ctx context.Context, ffmpegBin string, segs []assembledSeg, outPath string) error {
+	if len(segs) < 2 {
+		return fmt.Errorf("need >=2 segments")
+	}
+	args := []string{"-y"}
+	for _, sg := range segs {
+		args = append(args, "-i", sg.path)
+	}
+	var filterParts []string
+	for i := range segs {
+		filterParts = append(filterParts, fmt.Sprintf("[%d:v]settb=AVTB,setpts=PTS-STARTPTS[v%d]", i, i))
+	}
+	curLabel := "[v0]"
+	curTimeline := segs[0].dur
+	for i := 1; i < len(segs); i++ {
+		nextIn := fmt.Sprintf("[v%d]", i)
+		outLbl := fmt.Sprintf("[m%d]", i)
+		if i == len(segs)-1 {
+			outLbl = "[vout]"
+		}
+		isSwitchFade := segs[i].contMode == "scene_switch" &&
+			(segs[i].transition == "fade" || segs[i].transition == "dissolve" || segs[i].transition == "flash")
+		if isSwitchFade && curTimeline > 0.6 && segs[i].dur > 0.6 {
+			fadeDur := 0.35
+			if segs[i].transition == "flash" {
+				fadeDur = 0.20
+			}
+			offset := math.Max(0.05, curTimeline-fadeDur)
+			xfType := "fade"
+			if segs[i].transition == "flash" {
+				xfType = "fadewhite"
+			}
+			filterParts = append(filterParts, fmt.Sprintf("%s%sxfade=transition=%s:duration=%.3f:offset=%.3f%s",
+				curLabel, nextIn, xfType, fadeDur, offset, outLbl))
+			curTimeline = offset + segs[i].dur
+		} else {
+			// Seamless frame-accurate cut (no overlap loss for tail-chained clips!)
+			filterParts = append(filterParts, fmt.Sprintf("%s%sconcat=n=2:v=1:a=0%s", curLabel, nextIn, outLbl))
+			curTimeline += segs[i].dur
+		}
+		curLabel = outLbl
+	}
+	args = append(args,
+		"-filter_complex", strings.Join(filterParts, ";"),
+		"-map", "[vout]",
+		"-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "21", "-an", outPath,
+	)
+	sctx, scancel := context.WithTimeout(ctx, 240*time.Second)
+	defer scancel()
+	cmd := exec.CommandContext(sctx, ffmpegBin, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("xfade stitch failed: %v (%s)", err, firstLineErr(stderr.String()))
+	}
+	return nil
 }
 
 func firstLineErr(s string) string {

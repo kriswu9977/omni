@@ -769,13 +769,13 @@ func (s *AppState) CreateWorkflow(template string) *workflow.Workflow {
 	for s.WorkflowByID(id) != nil {
 		id = fmt.Sprintf("wf_%d", time.Now().UnixNano()%100000)
 	}
-	prov := s.ActiveProv
-	model := s.ActiveModel
 	effort := s.ActiveEffort
 	if effort == "" {
 		effort = "高"
 	}
-	wf := workflow.InstantiateTemplate(template, id, prov, model, effort)
+	// Leave workflow/node Provider & Model blank by default so newly created workflows dynamically
+	// follow the user's active global provider/model unless explicitly pinned in the inspector.
+	wf := workflow.InstantiateTemplate(template, id, "", "", effort)
 	wf.ProjectID = s.ProjectID
 	if template == "blank" || template == "" {
 		wf.Name = fmt.Sprintf(i18n.L("工作流 %d", "Workflow %d"), len(s.Workflows)+1)

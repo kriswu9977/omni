@@ -256,7 +256,7 @@ func View(c *ui.Context, p theme.Palette, s *state.AppState) {
 						ui.Row(c).Height(30).FillWidth().Padding(0, 12).BorderWidth(0, 0, 1, 0).BorderColor(p.Line).
 							AlignItems(ui.Center).Gap(6).Children(func() {
 							widgets.Icon(c, "scroll-text", 13.5, p.Tx2)
-							ui.Text(c, i18n.L("工作流运行日志", "Workflow Run Logs")).FontSize(12).FontWeight(600).TextColor(p.Tx)
+							ui.Text(c, i18n.L("工作流运行日志", "Workflow Run Logs")).FontSize(12).FontWeight(600).TextColor(p.Tx).SingleLine().Shrink(0)
 							if s.WfRunning {
 								widgets.Chip(c, p, "refresh-cw", i18n.L("运行中", "Running"), p.Accent, p.AccentSoft)
 							}
@@ -1086,26 +1086,11 @@ func renderInteractiveCanvas(c *ui.Context, p theme.Palette, s *state.AppState, 
 func nodeCardSubtitle(s *state.AppState, wf *workflow.Workflow, nd workflow.Node) string {
 	switch nd.Type {
 	case "agent":
+		effProv, effModel := s.ResolveWorkflowNodeModel(wf, nd, "", "")
+		ml := firstNonEmptyStr(s.ModelLabel(effProv, effModel), effModel, i18n.L("默认模型", "Default"))
+		eff := firstNonEmptyStr(nd.Effort, "高")
 		if nd.Model == "" && nd.Provider == "" {
-			defModel := ""
-			if wf != nil && wf.Defaults.Model != "" {
-				defModel = wf.Defaults.Model
-			}
-			if defModel != "" {
-				return i18n.L("默认模型 (", "Default (") + defModel + ")"
-			}
-			return i18n.L("默认模型", "Default Model")
-		}
-		ml := s.ModelLabel(nd.Provider, nd.Model)
-		if ml == "" {
-			ml = nd.Model
-		}
-		if ml == "" {
-			ml = i18n.L("默认模型", "Default")
-		}
-		eff := nd.Effort
-		if eff == "" {
-			eff = "高"
+			return ml + " · " + eff
 		}
 		return ml + " · " + eff
 	case "cond":

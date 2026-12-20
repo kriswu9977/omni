@@ -83,10 +83,18 @@ func BuildMasterAudioAndSRT(ctx context.Context, sb *DramaStoryboard, assetsDir 
 		audioDur := float64(len(pcm)) / float64(audioSampleRate)
 		sh.AudioPath = wavPath
 		sh.AudioDurSec = audioDur
-		// Ensure video shot duration comfortably fits the spoken audio + lead-in/out breathing room
+		// Ensure video shot duration comfortably fits the spoken audio + lead-in/out breathing room,
+		// without exceeding the single-clip model ceiling (max 15s).
 		minDur := audioDur + 0.65
 		if minDur < 2.6 {
 			minDur = 2.6
+		}
+		maxClip := sb.ClipMaxSec
+		if maxClip <= 0 || maxClip > 15.0 {
+			maxClip = 15.0
+		}
+		if minDur > maxClip {
+			minDur = maxClip
 		}
 		if sh.DurationSec < minDur {
 			sh.DurationSec = math.Round(minDur*10) / 10
@@ -123,8 +131,8 @@ func BuildMasterAudioAndSRT(ctx context.Context, sb *DramaStoryboard, assetsDir 
 				voiceEnv[idx] = 1.0
 			}
 		}
-		// Add subtle cinematic whoosh/boom at each shot cut (except shot 0)
-		if i > 0 {
+		// Add subtle cinematic whoosh/boom only on scene/hard cuts (never on seamless chain_tail continuations)
+		if i > 0 && sh.ContinuityMode != "chain_tail" {
 			addTransitionWhoosh(mixL, mixR, int(sh.StartTimeSec*audioSampleRate), audioSampleRate)
 		}
 	}

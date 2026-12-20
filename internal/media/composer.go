@@ -128,17 +128,21 @@ func EnsureVideoComposer(ctx context.Context) (string, error) {
 
 // RunVideoComposer runs `omni-video-composer <keyframes|compose> <manifestPath>`.
 func RunVideoComposer(ctx context.Context, subcmd, manifestPath string) (ComposerResult, error) {
+	return runVideoComposerArgs(ctx, subcmd, manifestPath)
+}
+
+func runVideoComposerArgs(ctx context.Context, args ...string) (ComposerResult, error) {
 	bin, err := EnsureVideoComposer(ctx)
 	if err != nil {
 		return ComposerResult{}, err
 	}
 	timeout := 180 * time.Second
-	if subcmd == "keyframes" {
+	if len(args) > 0 && (args[0] == "keyframes" || args[0] == "lastframe" || args[0] == "probe") {
 		timeout = 60 * time.Second
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, bin, subcmd, manifestPath)
+	cmd := exec.CommandContext(cctx, bin, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -162,6 +166,42 @@ func RunVideoComposer(ctx context.Context, subcmd, manifestPath string) (Compose
 		return res, errors.New(firstNonEmptyStr(res.Error, "video composer returned ok=false"))
 	}
 	return res, nil
+}
+
+// ExtractLastFrame extracts the final video frame of videoPath into outPNG.
+// It uses cross-platform FFmpeg when available and falls back to macOS native AVFoundation.
+func ExtractLastFrame(ctx context.Context, videoPath, outPNG string) error {
+	if DiscoverFFmpeg().Available {
+		if err := FFmpegExtractLastFrame(ctx, videoPath, outPNG); err == nil {
+			return nil
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		if err := os.MkdirAll(filepath.Dir(outPNG), 0o755); err != nil {
+			return err
+		}
+		_, err := runVideoComposerArgs(ctx, "lastframe", videoPath, outPNG)
+		return err
+	}
+	return FFmpegExtractLastFrame(ctx, videoPath, outPNG)
+}
+
+// ProbeClipDuration probes a media clip's actual duration in seconds using ffprobe
+// when installed, or macOS native AVFoundation otherwise.
+func ProbeClipDuration(ctx context.Context, videoPath string) (float64, error) {
+	if pr, err := FFmpegProbe(ctx, videoPath); err == nil && pr.DurationSec > 0 {
+		return pr.DurationSec, nil
+	}
+	if runtime.GOOS == "darwin" {
+		res, err := runVideoComposerArgs(ctx, "probe", videoPath)
+		if err == nil && res.Duration > 0 {
+			return res.Duration, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+	return 0, errors.New("unable to probe video duration")
 }
 
 // renderGoFallbackKeyframePNG writes a clean 9:16 cinema gradient PNG in pure Go if swiftc is unavailable.

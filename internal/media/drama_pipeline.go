@@ -25,8 +25,12 @@ type DramaPipeline struct {
 	DramaDir         string // <WorkDir>/drama (or <RunDir>/drama when no local workspace)
 	AssetsDir        string // <DramaDir>/assets
 	OutputDir        string // <DramaDir>/output
-	EpisodeNo        int
-	RunStartedAt     time.Time
+	EpisodeNo          int
+	TargetDurationSec  float64 // e.g. 120s / 150s / 180s
+	ClipMinSec         float64 // 1..15s (default 5s)
+	ClipMaxSec         float64 // 1..15s (default 10s)
+	ContinuityMode     string  // "tail_chain" | "flf2v" | "fast_parallel"
+	RunStartedAt       time.Time
 	ImageCfg         ImageAPIConfig
 	VideoCfg         VideoGenConfig
 	Cast             *CastDesign
@@ -67,20 +71,25 @@ func NewDramaPipeline(workDir, runDir string, imgCfg ImageAPIConfig) *DramaPipel
 	_ = os.MkdirAll(filepath.Join(assetsDir, "characters"), 0o755)
 	_ = os.MkdirAll(filepath.Join(assetsDir, "scenes"), 0o755)
 	_ = os.MkdirAll(filepath.Join(assetsDir, "keyframes"), 0o755)
+	_ = os.MkdirAll(filepath.Join(assetsDir, "tail_frames"), 0o755)
 	_ = os.MkdirAll(filepath.Join(assetsDir, "clips"), 0o755)
 	_ = os.MkdirAll(filepath.Join(assetsDir, "audio"), 0o755)
 	_ = os.MkdirAll(outputDir, 0o755)
 
 	return &DramaPipeline{
-		WorkDir:   workDir,
-		RunDir:    runDir,
-		DramaDir:  dramaDir,
-		AssetsDir: assetsDir,
-		OutputDir:    outputDir,
-		EpisodeNo:    1,
-		RunStartedAt: time.Now(),
-		ImageCfg:     imgCfg,
-		VideoCfg:  DetectVideoAPIFromEnv(),
+		WorkDir:           workDir,
+		RunDir:            runDir,
+		DramaDir:          dramaDir,
+		AssetsDir:         assetsDir,
+		OutputDir:         outputDir,
+		EpisodeNo:         1,
+		TargetDurationSec: 0, // populated from n1 target_duration when provided
+		ClipMinSec:        5.0,
+		ClipMaxSec:        10.0,
+		ContinuityMode:    "tail_chain",
+		RunStartedAt:      time.Now(),
+		ImageCfg:          imgCfg,
+		VideoCfg:          DetectVideoAPIFromEnv(),
 	}
 }
 
@@ -113,9 +122,24 @@ func (p *DramaPipeline) InvalidateForReroll(shotIDs []string) {
 		}
 	}
 	if p.Storyboard != nil {
+		// Mark requested shots AND cascade-invalidate downstream chain_tail shots in the same
+		// SceneGroup so rerolling an upstream shot never breaks tail-frame visual continuity!
 		for i := range p.Storyboard.Shots {
-			if p.RerollShotIDs[p.Storyboard.Shots[i].ID] {
-				p.Storyboard.Shots[i].NeedsReroll = true
+			sh := &p.Storyboard.Shots[i]
+			if p.RerollShotIDs[sh.ID] {
+				sh.NeedsReroll = true
+				_ = os.Remove(filepath.Join(p.AssetsDir, "clips", sh.ID+".mp4"))
+				grp := sh.SceneGroup
+				for j := i + 1; j < len(p.Storyboard.Shots); j++ {
+					next := &p.Storyboard.Shots[j]
+					if grp != "" && next.SceneGroup == grp && next.ContinuityMode == "chain_tail" {
+						next.NeedsReroll = true
+						p.RerollShotIDs[next.ID] = true
+						_ = os.Remove(filepath.Join(p.AssetsDir, "clips", next.ID+".mp4"))
+					} else {
+						break
+					}
+				}
 			}
 		}
 	}
@@ -164,6 +188,9 @@ func (p *DramaPipeline) EnsureStoryboard(brief, bibleText, scriptText, storyboar
 		return cloneStoryboard(p.Storyboard)
 	}
 	sb := LoadOrParseStoryboardSince(p.WorkDir, brief, bibleText, scriptText, storyboardText, p.RunStartedAt)
+	if p.TargetDurationSec > 0 || p.ClipMaxSec > 0 {
+		ReconcileStoryboardDurations(sb, p.TargetDurationSec, p.ClipMinSec, p.ClipMaxSec, p.ContinuityMode)
+	}
 	p.Storyboard = sb
 	_ = SaveStoryboardJSON(filepath.Join(p.DramaDir, "ep01_storyboard.json"), sb)
 	if p.RunDir != "" {
@@ -279,8 +306,36 @@ func (p *DramaPipeline) RunAudioStage(ctx context.Context, brief, bible, script,
 	return res, nil
 }
 
-// RunVideoClipsStage generates dynamic per-shot MP4 clips via configured I2V API (Kling/Jimeng/etc.)
-// or local FFmpeg Ken Burns motion rendering, persisting clip paths back into the storyboard manifest.
+// groupShotIndicesByScene partitions contiguous shots sharing the same SceneGroup into
+// sequential runs so distinct scene groups can execute in parallel while same-scene shots chain cleanly.
+func groupShotIndicesByScene(shots []ShotSpec) [][]int {
+	if len(shots) == 0 {
+		return nil
+	}
+	var groups [][]int
+	var cur []int
+	curGrp := ""
+	for i, sh := range shots {
+		g := strings.TrimSpace(sh.SceneGroup)
+		if g == "" {
+			g = fmt.Sprintf("solo_%d", i)
+		}
+		if len(cur) > 0 && g != curGrp {
+			groups = append(groups, cur)
+			cur = nil
+		}
+		curGrp = g
+		cur = append(cur, i)
+	}
+	if len(cur) > 0 {
+		groups = append(groups, cur)
+	}
+	return groups
+}
+
+// RunVideoClipsStage generates dynamic per-shot MP4 clips via configured I2V/FLF2V API or local FFmpeg,
+// executing distinct scene groups in parallel while chaining shots sequentially within each scene group
+// (extracting the previous clip's real last frame as the next clip's first frame for seamless continuity).
 func (p *DramaPipeline) RunVideoClipsStage(ctx context.Context, brief, bible, script, storyboard string, mode string) ([]VideoGenResult, error) {
 	p.videoMu.Lock()
 	defer p.videoMu.Unlock()
@@ -290,43 +345,197 @@ func (p *DramaPipeline) RunVideoClipsStage(ctx context.Context, brief, bible, sc
 	}
 	p.mu.Lock()
 	sb := cloneStoryboard(p.Storyboard)
+	castCopy := p.Cast
 	cfg := p.VideoCfg
+	strategy := firstNonEmptyStr(p.ContinuityMode, sb.ContinuityStrategy, "tail_chain")
 	p.mu.Unlock()
 
 	clipsDir := filepath.Join(p.AssetsDir, "clips")
+	tailDir := filepath.Join(p.AssetsDir, "tail_frames")
 	_ = os.MkdirAll(clipsDir, 0o755)
-	results := make([]VideoGenResult, 0, len(sb.Shots))
-	for i, sh := range sb.Shots {
-		outClip := filepath.Join(clipsDir, fmt.Sprintf("%s.mp4", sh.ID))
-		vr, err := GenerateShotVideo(ctx, cfg, VideoGenRequest{
-			ShotID:       sh.ID,
-			Mode:         firstNonEmptyStr(mode, "i2v"),
-			FirstFrame:   sh.KeyframePath,
-			AudioPath:    sh.AudioPath,
-			MotionPrompt: sh.VisualPrompt,
-			CameraMove:   sh.CameraMove,
-			DurationSec:  sh.DurationSec,
-			Width:        sb.Width,
-			Height:       sb.Height,
-			FPS:          sb.FPS,
-			OutputPath:   outClip,
-		}, nil)
-		if err != nil {
-			return results, err
-		}
-		results = append(results, vr)
-		if vr.ClipPath != "" {
-			p.mu.Lock()
-			if p.Storyboard != nil && i < len(p.Storyboard.Shots) {
-				p.Storyboard.Shots[i].VideoClipPath = vr.ClipPath
+	_ = os.MkdirAll(tailDir, 0o755)
+
+	results := make([]VideoGenResult, len(sb.Shots))
+	groups := groupShotIndicesByScene(sb.Shots)
+
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+		sem      = make(chan struct{}, 2) // parallel across distinct scene groups, sequential inside each group
+	)
+
+	useTailChain := !strings.EqualFold(strategy, "fast_parallel")
+
+	for _, grp := range groups {
+		indices := grp
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			prevClipPath := ""
+			prevShotID := ""
+			upstreamRegenerated := false
+			for pos, idx := range indices {
+				if ctx.Err() != nil {
+					return
+				}
+				sh := sb.Shots[idx]
+				outClip := filepath.Join(clipsDir, fmt.Sprintf("%s.mp4", sh.ID))
+
+				// Reuse existing valid clip on partial QA reroll if neither this shot nor an upstream chained shot changed
+				if !upstreamRegenerated && !sh.NeedsReroll && sh.VideoClipPath == outClip {
+					if fi, serr := os.Stat(outClip); serr == nil && fi.Size() > 1024 {
+						dur := sh.ActualDurSec
+						if dur <= 0 {
+							dur = sh.DurationSec
+						}
+						results[idx] = VideoGenResult{
+							ShotID:       sh.ID,
+							ClipPath:     outClip,
+							EngineLabel:  "复用已通过校验片段 (Cached)",
+							ActualDurSec: dur,
+							TailChained:  sh.TailFramePath != "",
+							Mode:         firstNonEmptyStr(mode, "i2v"),
+						}
+						prevClipPath = outClip
+						prevShotID = sh.ID
+						continue
+					}
+				}
+				upstreamRegenerated = true
+
+				// Collect locked character turnaround sheets, scene concept ref, appearance anchors & negative prompts
+				var charRefs []string
+				var anchorNotes []string
+				var negNotes []string
+				var seed int64
+				sceneRef := ""
+				if castCopy != nil {
+					seen := map[string]bool{}
+					for _, cid := range sh.CharacterIDs {
+						if ch := castCopy.FindCharacter(cid); ch != nil {
+							if ch.SelectedRefPath != "" && !seen[ch.SelectedRefPath] {
+								seen[ch.SelectedRefPath] = true
+								charRefs = append(charRefs, ch.SelectedRefPath)
+							}
+							anchorNotes = append(anchorNotes, ch.AnchorSummary())
+							if strings.TrimSpace(ch.NegativePrompt) != "" {
+								negNotes = append(negNotes, strings.TrimSpace(ch.NegativePrompt))
+							}
+							if seed == 0 && ch.Seed > 0 {
+								seed = ch.Seed
+							}
+						}
+					}
+					if len(charRefs) == 0 && sh.Speaker != "" && sh.Speaker != "旁白" {
+						if ch := castCopy.FindCharacter(firstNonEmptyStr(sh.SpeakerID, sh.Speaker)); ch != nil {
+							if ch.SelectedRefPath != "" {
+								charRefs = append(charRefs, ch.SelectedRefPath)
+							}
+							anchorNotes = append(anchorNotes, ch.AnchorSummary())
+							if strings.TrimSpace(ch.NegativePrompt) != "" {
+								negNotes = append(negNotes, strings.TrimSpace(ch.NegativePrompt))
+							}
+							if seed == 0 && ch.Seed > 0 {
+								seed = ch.Seed
+							}
+						}
+					}
+					if sh.SceneID != "" {
+						if sc := castCopy.FindScene(sh.SceneID); sc != nil && sc.RefImagePath != "" {
+							sceneRef = sc.RefImagePath
+						}
+					}
+				}
+
+				firstFrame := sh.KeyframePath
+				lastFrame := ""
+				reqMode := firstNonEmptyStr(mode, "i2v")
+				tailChained := false
+				tailFramePath := ""
+
+				// Tail-frame chaining for continuous shots within the same SceneGroup!
+				if useTailChain && pos > 0 && sh.ContinuityMode == "chain_tail" && prevClipPath != "" {
+					candTail := filepath.Join(tailDir, fmt.Sprintf("%s_to_%s_tail.png", sanitizeAssetID(prevShotID), sanitizeAssetID(sh.ID)))
+					if err := ExtractLastFrame(ctx, prevClipPath, candTail); err == nil {
+						tailFramePath = candTail
+						firstFrame = candTail
+						if sh.KeyframePath != "" && sh.KeyframePath != candTail {
+							lastFrame = sh.KeyframePath
+							reqMode = "flf2v"
+						}
+						tailChained = true
+					}
+				}
+
+				motionPrompt := strings.TrimSpace(sh.VisualPrompt)
+				if strings.TrimSpace(sh.LightingAnchor) != "" {
+					motionPrompt = strings.TrimSpace(motionPrompt + " | Lighting: " + strings.TrimSpace(sh.LightingAnchor))
+				}
+				if strings.TrimSpace(sh.EndFramePrompt) != "" {
+					motionPrompt = strings.TrimSpace(motionPrompt + " | End pose: " + strings.TrimSpace(sh.EndFramePrompt))
+				}
+
+				vr, err := GenerateShotVideo(ctx, cfg, VideoGenRequest{
+					ShotID:            sh.ID,
+					Mode:              reqMode,
+					FirstFrame:        firstFrame,
+					LastFrame:         lastFrame,
+					CharacterRefs:     charRefs,
+					SceneRef:          sceneRef,
+					AppearanceAnchors: strings.Join(anchorNotes, " "),
+					WardrobeState:     sh.WardrobeState,
+					NegativePrompt:    strings.Join(negNotes, "; "),
+					ContinuityMode:    sh.ContinuityMode,
+					Seed:              seed,
+					AudioPath:         sh.AudioPath,
+					MotionPrompt:      motionPrompt,
+					CameraMove:        sh.CameraMove,
+					DurationSec:       sh.DurationSec,
+					Width:             sb.Width,
+					Height:            sb.Height,
+					FPS:               sb.FPS,
+					OutputPath:        outClip,
+				}, nil)
+				if err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					errMu.Unlock()
+					return
+				}
+				vr.TailChained = tailChained
+				results[idx] = vr
+				if vr.ClipPath != "" {
+					prevClipPath = vr.ClipPath
+					prevShotID = sh.ID
+					p.mu.Lock()
+					if p.Storyboard != nil && idx < len(p.Storyboard.Shots) {
+						p.Storyboard.Shots[idx].VideoClipPath = vr.ClipPath
+						p.Storyboard.Shots[idx].TailFramePath = tailFramePath
+						if vr.ActualDurSec > 0 {
+							p.Storyboard.Shots[idx].ActualDurSec = vr.ActualDurSec
+						}
+					}
+					p.mu.Unlock()
+				}
 			}
-			p.mu.Unlock()
-		}
+		}()
 	}
+	wg.Wait()
+
 	p.mu.Lock()
 	sbUpdated := cloneStoryboard(p.Storyboard)
 	p.mu.Unlock()
 	_ = SaveStoryboardJSON(filepath.Join(p.AssetsDir, "manifest.json"), sbUpdated)
+	if firstErr != nil {
+		return results, firstErr
+	}
 	return results, nil
 }
 
@@ -417,6 +626,9 @@ func (p *DramaPipeline) RunEditAndExportStage(
 
 	p.mu.Lock()
 	p.FinalRes = &res
+	if p.Storyboard != nil && res.Duration > 0 {
+		p.Storyboard.ActualDurationSec = res.Duration
+	}
 	if strings.HasSuffix(strings.ToLower(res.Output), ".mp4") {
 		p.FinalMP4Path = res.Output
 		p.RunMP4Path = runMP4

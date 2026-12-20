@@ -654,6 +654,80 @@ func (s *AppState) RunCLIInstallInTerminal(providerID string, isUpdate bool) {
 	s.Toast("info", fmt.Sprintf(i18n.L("已在内置终端执行：%s", "Running in Terminal: %s"), cmdStr))
 }
 
+type persistedAgentPrefs struct {
+	ActiveProv    string            `json:"activeProv"`
+	ActiveModel   string            `json:"activeModel"`
+	ActiveEffort  string            `json:"activeEffort,omitempty"`
+	ProvLastModel map[string]string `json:"provLastModel,omitempty"`
+}
+
+// LoadActiveAgentPrefs restores the user's last selected default provider/model/effort
+// from ~/.omni/agent_prefs.json and synchronizes Settings › Default Routing.
+func (s *AppState) LoadActiveAgentPrefs() {
+	s.AgentPrefsLoaded = true
+	var prefs persistedAgentPrefs
+	if err := store.ReadJSON(store.AgentPrefsPath(), &prefs); err != nil {
+		s.syncChatRouteSetting()
+		return
+	}
+	if len(prefs.ProvLastModel) > 0 {
+		if s.ProvLastModel == nil {
+			s.ProvLastModel = map[string]string{}
+		}
+		for k, v := range prefs.ProvLastModel {
+			if k != "" && v != "" {
+				s.ProvLastModel[k] = v
+			}
+		}
+	}
+	if prefs.ActiveEffort != "" {
+		s.ActiveEffort = prefs.ActiveEffort
+	}
+	if prefs.ActiveProv != "" {
+		if p := s.ProviderByID(prefs.ActiveProv); p != nil && (p.Kind != "cli" || p.Status != "missing") {
+			s.ActiveProv = p.ID
+			if prefs.ActiveModel != "" {
+				s.ActiveModel = prefs.ActiveModel
+				s.normalizeActiveModelForProvider(p)
+			} else if len(p.Models) > 0 {
+				s.ActiveModel = p.Models[0].ID
+			}
+		}
+	}
+	s.syncChatRouteSetting()
+}
+
+// SaveActiveAgentPrefs persists the user's selected default provider/model/effort to ~/.omni/agent_prefs.json.
+func (s *AppState) SaveActiveAgentPrefs() error {
+	if s.ActiveProv == "" && s.ActiveModel == "" {
+		return nil
+	}
+	prefs := persistedAgentPrefs{
+		ActiveProv:    s.ActiveProv,
+		ActiveModel:   s.ActiveModel,
+		ActiveEffort:  s.ActiveEffort,
+		ProvLastModel: s.ProvLastModel,
+	}
+	return store.WriteJSONAtomic(store.AgentPrefsPath(), prefs)
+}
+
+func (s *AppState) saveActiveAgentPrefsIfReady() {
+	s.syncChatRouteSetting()
+	if s.AgentPrefsLoaded || s.RunOnUI != nil {
+		_ = s.SaveActiveAgentPrefs()
+	}
+}
+
+func (s *AppState) syncChatRouteSetting() {
+	if s.Settings == nil || s.ActiveProv == "" || s.ActiveModel == "" {
+		return
+	}
+	want := s.ActiveProv + "|" + s.ActiveModel
+	if cur, ok := s.Settings.Get("models.route.chat").(string); !ok || cur != want {
+		s.Settings.Set("models.route.chat", want)
+	}
+}
+
 // SelectAgentProvider switches the active Agent (CLI/API provider) cleanly while preserving
 // each Agent's last selected model (or defaulting to its first model).
 func (s *AppState) SelectAgentProvider(providerID string) {
@@ -668,17 +742,20 @@ func (s *AppState) SelectAgentProvider(providerID string) {
 		s.ProvLastModel[s.ActiveProv] = s.ActiveModel
 	}
 	s.ActiveProv = p.ID
+	matched := false
 	if prev := s.ProvLastModel[p.ID]; prev != "" {
 		for _, m := range p.Models {
 			if m.ID == prev {
 				s.ActiveModel = prev
-				return
+				matched = true
+				break
 			}
 		}
 	}
-	if len(p.Models) > 0 {
+	if !matched && len(p.Models) > 0 {
 		s.ActiveModel = p.Models[0].ID
 	}
+	s.saveActiveAgentPrefsIfReady()
 }
 
 // SelectModelForActiveAgent sets the active model for the currently selected Agent and remembers it.
@@ -693,6 +770,7 @@ func (s *AppState) SelectModelForActiveAgent(modelID string) {
 	if s.ActiveProv != "" {
 		s.ProvLastModel[s.ActiveProv] = modelID
 	}
+	s.saveActiveAgentPrefsIfReady()
 }
 
 // OpenCLILoginInTerminal closes Settings, activates Omni's Terminal with visible guidance,

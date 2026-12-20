@@ -1013,6 +1013,9 @@ type AppState struct {
 	ActiveProv            string
 	ActiveModel           string
 	ProvLastModel         map[string]string
+	AgentPrefsLoaded      bool `json:"-"`
+	WfCostCapDraft        string `json:"-"`
+	WfCostCapWfID         string `json:"-"`
 	ModelFilter           string
 	LaunchInteractiveTerm func(cmd string) error                            `json:"-"`
 	ProbeCLIModelsFunc    func(provID, binPath string) ([]agent.ModelInfo, error) `json:"-"`
@@ -2449,8 +2452,8 @@ func (s *AppState) SwitchModelByQuery(query string) bool {
 		for _, m := range pv.Models {
 			hay := strings.ToLower(pv.ID + " " + pv.Name + " " + m.ID + " " + m.Label)
 			if strings.EqualFold(m.ID, q) || strings.EqualFold(m.Label, q) || strings.Contains(hay, q) {
-				s.ActiveProv = pv.ID
-				s.ActiveModel = m.ID
+				s.SelectAgentProvider(pv.ID)
+				s.SelectModelForActiveAgent(m.ID)
 				s.Toast("ok", fmt.Sprintf(i18n.L("已切换模型：%s · %s", "Switched model: %s · %s"), pv.Name, m.Label))
 				return true
 			}

@@ -1,6 +1,7 @@
 package state
 
 import (
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui/editor"
@@ -1215,7 +1216,7 @@ func initSettingsSession(s *AppState) *settings.Session {
 		{ID: "keymap.scheme", Page: "keymap", Title: "快捷键方案", Desc: "默认采用 GoLand 键位，并为 Agent 能力补充了专属快捷键", Scope: settings.ScopeGlobal, Default: "GoLand (macOS)", Instant: true, Keywords: "goland macos windows linux shortcut"},
 
 		// Agent · models
-		{ID: "models.route.chat", Page: "models", Title: "对话 / 编码默认模型", Desc: "新线程默认使用的 Agent", Scope: settings.ScopeGlobal, Default: "claude|claude-sonnet-5-5", Keywords: "agent.defaultProvider model routing"},
+		{ID: "models.route.chat", Page: "models", Title: "对话 / 编码默认模型", Desc: "新线程默认使用的 Agent", Scope: settings.ScopeGlobal, Default: "claude|claude-sonnet-5-5", Instant: true, Keywords: "agent.defaultProvider model routing"},
 		{ID: "models.route.plan", Page: "models", Title: "规划与方案默认模型", Desc: "规划模式默认模型", Scope: settings.ScopeGlobal, Default: "claude|claude-opus-5-5"},
 		{ID: "models.route.review", Page: "models", Title: "代码审查默认模型", Desc: "PR 与变更审查默认模型", Scope: settings.ScopeGlobal, Default: "antigravity|gemini-3-pro"},
 		{ID: "models.route.commit", Page: "models", Title: "提交信息 / 摘要默认模型", Desc: "生成提交信息默认模型", Scope: settings.ScopeGlobal, Default: "claude|claude-haiku-5-5"},
@@ -1487,6 +1488,17 @@ func initSettingsSession(s *AppState) *settings.Session {
 		case "agent.defaultPerm":
 			if str, ok := v.(string); ok {
 				s.ActivePerm = policy.Mode(str)
+			}
+		case "models.route.chat":
+			if str, ok := v.(string); ok {
+				if pID, mID, found := strings.Cut(str, "|"); found && pID != "" {
+					if s.ActiveProv != pID || s.ActiveModel != mID {
+						s.SelectAgentProvider(pID)
+						if mID != "" {
+							s.SelectModelForActiveAgent(mID)
+						}
+					}
+				}
 			}
 		case "keymap.scheme":
 			if str, ok := v.(string); ok {

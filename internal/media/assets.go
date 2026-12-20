@@ -16,26 +16,58 @@ import (
 // CharacterAsset defines a persistent short-drama character anchor used across episodes
 // to keep appearance, wardrobe, and voice consistent across all shots.
 type CharacterAsset struct {
-	ID               string            `json:"id"`
-	Name             string            `json:"name"`
-	Role             string            `json:"role"` // protagonist | antagonist | supporting | narrator
-	GenderAge        string            `json:"gender_age,omitempty"`
-	VoiceGender      string            `json:"voice_gender,omitempty"` // male | female | narrator
-	AppearancePrompt string            `json:"appearance_prompt"`
-	WardrobeVariants map[string]string `json:"wardrobe_variants,omitempty"`
-	RefSheetPaths    []string          `json:"ref_sheet_paths,omitempty"`
-	SelectedRefPath  string            `json:"selected_ref_path,omitempty"`
-	Seed             int64             `json:"seed,omitempty"`
-	VoiceProvider    string            `json:"voice_provider,omitempty"` // doubao | minimax | fish | elevenlabs | mac_say
-	VoiceID          string            `json:"voice_id,omitempty"`
-	VoiceStyle       string            `json:"voice_style,omitempty"`
-	Locked           bool              `json:"locked"`
+	ID                  string            `json:"id"`
+	Name                string            `json:"name"`
+	Role                string            `json:"role"` // protagonist | antagonist | supporting | narrator
+	GenderAge           string            `json:"gender_age,omitempty"`
+	VoiceGender         string            `json:"voice_gender,omitempty"` // male | female | narrator
+	HairAndFace         string            `json:"hair_and_face,omitempty"`
+	Costume             string            `json:"costume,omitempty"`
+	DistinctiveFeatures string            `json:"distinctive_features,omitempty"`
+	AppearancePrompt    string            `json:"appearance_prompt"`
+	NegativePrompt      string            `json:"negative_prompt,omitempty"`
+	ColorHex            string            `json:"color_hex,omitempty"`
+	WardrobeVariants    map[string]string `json:"wardrobe_variants,omitempty"`
+	RefSheetPaths       []string          `json:"ref_sheet_paths,omitempty"`
+	SelectedRefPath     string            `json:"selected_ref_path,omitempty"`
+	Seed                int64             `json:"seed,omitempty"`
+	VoiceProvider       string            `json:"voice_provider,omitempty"` // doubao | minimax | fish | elevenlabs | mac_say
+	VoiceID             string            `json:"voice_id,omitempty"`
+	VoiceStyle          string            `json:"voice_style,omitempty"`
+	Locked              bool              `json:"locked"`
+}
+
+// AnchorSummary builds a compact, deterministic visual identity anchor string combining face,
+// hair, costume, distinctive traits, and base appearance prompt so every shot stays consistent.
+func (c CharacterAsset) AnchorSummary() string {
+	var parts []string
+	if s := strings.TrimSpace(c.GenderAge); s != "" {
+		parts = append(parts, s)
+	}
+	if s := strings.TrimSpace(c.HairAndFace); s != "" {
+		parts = append(parts, "face/hair: "+s)
+	}
+	if s := strings.TrimSpace(c.Costume); s != "" {
+		parts = append(parts, "costume: "+s)
+	}
+	if s := strings.TrimSpace(c.DistinctiveFeatures); s != "" {
+		parts = append(parts, "traits: "+s)
+	}
+	if s := strings.TrimSpace(c.AppearancePrompt); s != "" {
+		parts = append(parts, s)
+	}
+	if len(parts) == 0 {
+		return c.Name
+	}
+	return fmt.Sprintf("[%s: %s]", firstNonEmptyStr(c.Name, c.ID), strings.Join(parts, "; "))
 }
 
 // SceneAsset defines a reusable environment/location concept sheet for lighting & prop continuity.
 type SceneAsset struct {
 	ID           string `json:"id"`
 	Name         string `json:"name"`
+	Location     string `json:"location,omitempty"`
+	TimeOfDay    string `json:"time_of_day,omitempty"`
 	Lighting     string `json:"lighting,omitempty"`
 	EnvPrompt    string `json:"env_prompt"`
 	RefImagePath string `json:"ref_image_path,omitempty"`
@@ -169,16 +201,42 @@ func tryParseCastJSON(raw string) *CastDesign {
 			name := firstNonEmptyStr(anyStr(m, "name", "character", "角色名"), fmt.Sprintf("角色%d", i+1))
 			id := firstNonEmptyStr(anyStr(m, "id", "char_id"), fmt.Sprintf("char_%02d", i+1))
 			vg := firstNonEmptyStr(anyStr(m, "voice_gender", "gender"), inferVoiceGender(name))
+			hairFace := anyStr(m, "hair_and_face", "face_hair", "五官发型")
+			costume := anyStr(m, "costume", "outfit", "wardrobe", "服装")
+			traits := anyStr(m, "distinctive_features", "signature_traits", "features", "特征锚点")
+			neg := anyStr(m, "negative_prompt", "negative", "反向提示词")
+			colorHex := anyStr(m, "color_hex", "theme_color")
+			genderAge := firstNonEmptyStr(anyStr(m, "gender_age", "age_range", "age", "年龄性别"), strings.TrimSpace(anyStr(m, "gender")+" "+anyStr(m, "age_range")))
+			var wardrobe map[string]string
+			if rawW, ok := m["wardrobe_variants"].(map[string]any); ok && len(rawW) > 0 {
+				wardrobe = make(map[string]string, len(rawW))
+				for k, v := range rawW {
+					if vs := strings.TrimSpace(fmt.Sprintf("%v", v)); vs != "" {
+						wardrobe[k] = vs
+					}
+				}
+			}
+			var seed int64
+			if sf := anyFloat(m, "seed"); sf > 0 {
+				seed = int64(sf)
+			}
 			cd.Characters = append(cd.Characters, CharacterAsset{
-				ID:               id,
-				Name:             name,
-				Role:             firstNonEmptyStr(anyStr(m, "role", "定位"), "protagonist"),
-				GenderAge:        anyStr(m, "gender_age", "age", "年龄性别"),
-				VoiceGender:      vg,
-				AppearancePrompt: firstNonEmptyStr(anyStr(m, "appearance_prompt", "visual_anchor", "appearance", "外貌"), fmt.Sprintf("East Asian film character %s, consistent facial structure, cinematic portrait", name)),
-				VoiceProvider:    firstNonEmptyStr(anyStr(m, "voice_provider"), "auto"),
-				VoiceID:          anyStr(m, "voice_id", "voice", "声线"),
-				VoiceStyle:       anyStr(m, "voice_style", "tone", "情绪风格"),
+				ID:                  id,
+				Name:                name,
+				Role:                firstNonEmptyStr(anyStr(m, "role", "定位"), "protagonist"),
+				GenderAge:           genderAge,
+				VoiceGender:         vg,
+				HairAndFace:         hairFace,
+				Costume:             costume,
+				DistinctiveFeatures: traits,
+				AppearancePrompt:    firstNonEmptyStr(anyStr(m, "appearance_prompt", "visual_anchor", "appearance", "外貌"), fmt.Sprintf("East Asian film character %s, consistent facial structure, cinematic portrait", name)),
+				NegativePrompt:      neg,
+				ColorHex:            colorHex,
+				WardrobeVariants:    wardrobe,
+				Seed:                seed,
+				VoiceProvider:       firstNonEmptyStr(anyStr(m, "voice_provider"), "auto"),
+				VoiceID:             firstNonEmptyStr(anyStr(m, "voice_id", "voice", "声线"), anyStr(m, "voice_profile")),
+				VoiceStyle:          anyStr(m, "voice_style", "tone", "情绪风格"),
 			})
 		}
 		for i, item := range firstSlice(obj, "scenes", "locations", "settings") {
@@ -190,8 +248,10 @@ func tryParseCastJSON(raw string) *CastDesign {
 			cd.Scenes = append(cd.Scenes, SceneAsset{
 				ID:        firstNonEmptyStr(anyStr(m, "id", "scene_id"), fmt.Sprintf("scene_%02d", i+1)),
 				Name:      sname,
+				Location:  anyStr(m, "location", "地点"),
+				TimeOfDay: anyStr(m, "time_of_day", "time", "时段"),
 				Lighting:  firstNonEmptyStr(anyStr(m, "lighting", "光影"), "dramatic cinematic rim light"),
-				EnvPrompt: firstNonEmptyStr(anyStr(m, "env_prompt", "prompt", "description", "环境描述"), fmt.Sprintf("9:16 cinematic film location: %s, atmospheric volumetric lighting, no text", sname)),
+				EnvPrompt: firstNonEmptyStr(anyStr(m, "env_prompt", "visual_prompt", "prompt", "description", "环境描述"), fmt.Sprintf("9:16 cinematic film location: %s, atmospheric volumetric lighting, no text", sname)),
 			})
 		}
 		if len(cd.Characters) > 0 {
@@ -422,8 +482,11 @@ func GenerateCharacterAndSceneAssets(
 			outPath := filepath.Join(charDir, fmt.Sprintf("%s_ref_v%d.png", sanitizeAssetID(ch.ID), v))
 			ch.RefSheetPaths = append(ch.RefSheetPaths, outPath)
 			charPaths = append(charPaths, outPath)
-			prompt := fmt.Sprintf("Character reference sheet & costume turnaround (front, 3/4, profile) for Chinese vertical short drama, ultra-consistent face, studio neutral rim lighting, NO text or watermark. Character: %s (%s). %s",
-				ch.Name, ch.GenderAge, ch.AppearancePrompt)
+			prompt := fmt.Sprintf("Character reference sheet & costume turnaround (front, 3/4, profile) for Chinese vertical short drama, ultra-consistent face, studio neutral rim lighting, NO text or watermark. %s",
+				ch.AnchorSummary())
+			if strings.TrimSpace(ch.NegativePrompt) != "" {
+				prompt += " Avoid: " + strings.TrimSpace(ch.NegativePrompt)
+			}
 			wg.Add(1)
 			sem <- struct{}{}
 			go genImage(outPath, prompt, cd.Mood, ci*10+v)

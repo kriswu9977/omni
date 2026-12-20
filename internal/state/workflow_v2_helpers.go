@@ -687,8 +687,6 @@ func (s *AppState) RunWorkflowSingleNode(wf *workflow.Workflow, targetNodeID str
 	res := s.RunWorkflowWithOptions(miniWf, WorkflowRunOptions{
 		ProjectID:     s.ProjectID,
 		WorkspaceID:   s.Win.Workspace,
-		ProviderID:    s.ActiveProv,
-		Model:         s.ActiveModel,
 		InitialInputs: overrideInputs,
 		PreSeedScope:  scope,
 		TriggerSource: "single_node",

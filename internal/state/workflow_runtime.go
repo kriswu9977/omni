@@ -206,8 +206,6 @@ func (s *AppState) StartWorkflowInteractive(wf *workflow.Workflow, promptOverrid
 	return s.RunWorkflowWithOptions(wf, WorkflowRunOptions{
 		ProjectID:        s.ProjectID,
 		WorkspaceID:      s.Win.Workspace,
-		ProviderID:       s.ActiveProv,
-		Model:            s.ActiveModel,
 		PromptOverride:   strings.TrimSpace(promptOverride),
 		InitialInputs:    initialInputs,
 		InteractiveHuman: true,
@@ -226,13 +224,117 @@ func (s *AppState) RunWorkflow(wf *workflow.Workflow) error {
 	res := s.RunWorkflowWithOptions(wf, WorkflowRunOptions{
 		ProjectID:        s.ProjectID,
 		WorkspaceID:      s.Win.Workspace,
-		ProviderID:       s.ActiveProv,
-		Model:            s.ActiveModel,
 		InteractiveHuman: s.RunOnUI != nil,
 		TriggerSource:    "canvas",
 		Async:            s.RunOnUI != nil,
 	})
 	return res.Err
+}
+
+// ProviderOwnsModel reports whether modelID appears in provID's known model catalog (including effort variants).
+func (s *AppState) ProviderOwnsModel(provID, modelID string) bool {
+	modelID = strings.TrimSpace(modelID)
+	if provID == "" || modelID == "" {
+		return false
+	}
+	p := s.ProviderByID(provID)
+	if p == nil {
+		return false
+	}
+	for _, m := range p.Models {
+		if m.ID == modelID {
+			return true
+		}
+		for _, v := range m.EffortVariants {
+			if v == modelID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *AppState) defaultModelForProvider(provID string) string {
+	if provID == "" {
+		return s.ActiveModel
+	}
+	if provID == s.ActiveProv && s.ActiveModel != "" {
+		return s.ActiveModel
+	}
+	if s.ProvLastModel != nil && s.ProvLastModel[provID] != "" {
+		return s.ProvLastModel[provID]
+	}
+	if p := s.ProviderByID(provID); p != nil && len(p.Models) > 0 {
+		return p.Models[0].ID
+	}
+	return ""
+}
+
+// ResolveWorkflowDefaultModel resolves the workflow-level effective (providerID, modelID),
+// honoring explicit workflow Defaults over run-level fallback and active global selection,
+// while skipping stale cross-provider model IDs when Defaults.Provider is unset.
+func (s *AppState) ResolveWorkflowDefaultModel(wf *workflow.Workflow, optProv, optModel string) (provID, modelID string) {
+	defProv := ""
+	defModel := ""
+	if wf != nil {
+		defProv = strings.TrimSpace(wf.Defaults.Provider)
+		defModel = strings.TrimSpace(wf.Defaults.Model)
+	}
+	provID = firstNonEmpty(defProv, strings.TrimSpace(optProv), s.ActiveProv)
+
+	if defModel != "" {
+		if defProv != "" {
+			return provID, defModel
+		}
+		p := s.ProviderByID(provID)
+		if p == nil || p.Kind == "api" || len(p.Models) == 0 || s.ProviderOwnsModel(provID, defModel) {
+			return provID, defModel
+		}
+	}
+	if strings.TrimSpace(optModel) != "" && (strings.TrimSpace(optProv) == "" || strings.TrimSpace(optProv) == provID) {
+		p := s.ProviderByID(provID)
+		if p == nil || p.Kind == "api" || len(p.Models) == 0 || s.ProviderOwnsModel(provID, optModel) {
+			return provID, strings.TrimSpace(optModel)
+		}
+	}
+	return provID, s.defaultModelForProvider(provID)
+}
+
+// ResolveWorkflowNodeModel resolves the effective (providerID, modelID) for an Agent node.
+// Precedence: Node explicit > Workflow Defaults > Run fallback > Active global selection.
+func (s *AppState) ResolveWorkflowNodeModel(wf *workflow.Workflow, n workflow.Node, optProv, optModel string) (provID, modelID string) {
+	wfProv, wfModel := s.ResolveWorkflowDefaultModel(wf, optProv, optModel)
+	nProv := strings.TrimSpace(n.Provider)
+	nModel := strings.TrimSpace(n.Model)
+
+	provID = firstNonEmpty(nProv, wfProv)
+	if nModel != "" {
+		return provID, nModel
+	}
+	if nProv == "" || nProv == wfProv {
+		if wfModel != "" {
+			return provID, wfModel
+		}
+	}
+	return provID, s.defaultModelForProvider(provID)
+}
+
+func resolveNodeModelFromSnap(n workflow.Node, wfProv, wfModel string, providers map[string]Provider) (provID, modelID string) {
+	nProv := strings.TrimSpace(n.Provider)
+	nModel := strings.TrimSpace(n.Model)
+	provID = firstNonEmpty(nProv, wfProv)
+	if nModel != "" {
+		return provID, nModel
+	}
+	if nProv == "" || nProv == wfProv {
+		if wfModel != "" {
+			return provID, wfModel
+		}
+	}
+	if p, ok := providers[provID]; ok && len(p.Models) > 0 {
+		return provID, p.Models[0].ID
+	}
+	return provID, wfModel
 }
 
 // RunWorkflowWithOptions executes a Workflow DAG with full artifact persistence, real Agent/Shell node execution
@@ -293,8 +395,7 @@ func (s *AppState) RunWorkflowWithOptions(wf *workflow.Workflow, opt WorkflowRun
 	reportPath := filepath.Join(absDir, "SUMMARY.md")
 	displayReport := filepath.ToSlash(filepath.Join(displayDir, "SUMMARY.md"))
 
-	provID := firstNonEmpty(opt.ProviderID, s.ActiveProv)
-	modelID := firstNonEmpty(opt.Model, s.ActiveModel)
+	provID, modelID := s.ResolveWorkflowDefaultModel(wfSnap, opt.ProviderID, opt.Model)
 	effort := firstNonEmpty(s.ActiveEffort, "高")
 
 	// Ensure a Thread exists when triggered from Canvas / interactive UI (or reuse caller-supplied Thread from Automation)
@@ -829,13 +930,42 @@ func (s *AppState) executeWorkflowDAG(
 			}
 			res.Outputs["brief"] = brief
 			res.Outputs["input"] = userRawInput
+			// Sync short-drama duration budget, single-clip range (1-15s), and continuity mode into DramaPipeline
+			durSummary := ""
+			if dramaPipe != nil {
+				if ep := parseEpisodeNo(res.Outputs["episode_no"]); ep > 0 {
+					dramaPipe.EpisodeNo = ep
+				}
+				if td, ok := res.Outputs["target_duration"]; ok && td != nil {
+					if secs := media.ParseDurationSeconds(fmt.Sprintf("%v", td), 0); secs > 0 {
+						dramaPipe.TargetDurationSec = secs
+						res.Outputs["target_duration_sec"] = secs
+					}
+				}
+				if cr, ok := res.Outputs["clip_duration_range"]; ok && cr != nil {
+					lo, hi := media.ParseClipDurationRange(fmt.Sprintf("%v", cr), 5.0, 10.0)
+					dramaPipe.ClipMinSec = lo
+					dramaPipe.ClipMaxSec = hi
+					res.Outputs["clip_min_sec"] = lo
+					res.Outputs["clip_max_sec"] = hi
+				}
+				if cm, ok := res.Outputs["continuity_mode"]; ok && cm != nil {
+					if sMode := strings.TrimSpace(fmt.Sprintf("%v", cm)); sMode != "" {
+						dramaPipe.ContinuityMode = sMode
+					}
+				}
+				if dramaPipe.TargetDurationSec > 0 {
+					durSummary = fmt.Sprintf("\n目标总时长：%.0fs（单段 %.0f–%.0fs · 连贯模式：%s）",
+						dramaPipe.TargetDurationSec, dramaPipe.ClipMinSec, dramaPipe.ClipMaxSec, firstNonEmpty(dramaPipe.ContinuityMode, "tail_chain"))
+				}
+			}
 			mu.Lock()
 			if strings.TrimSpace(brief) != "" {
 				runtimeBrief = brief
 			}
 			mu.Unlock()
-			outText = fmt.Sprintf("触发方式：%s\n任务输入：%s\n工作目录：%s\n产物输出目录：%s",
-				firstNonEmpty(opt.TriggerSource, "manual"), brief, firstNonEmpty(workDir, "(无本地目录)"), displayDir)
+			outText = fmt.Sprintf("触发方式：%s\n任务输入：%s%s\n工作目录：%s\n产物输出目录：%s",
+				firstNonEmpty(opt.TriggerSource, "manual"), brief, durSummary, firstNonEmpty(workDir, "(无本地目录)"), displayDir)
 			res.Output = firstNonEmpty(firstLineSummary(brief, 120), fmt.Sprintf("触发器「%s」已启动", n.Label))
 
 		case "agent":
@@ -846,8 +976,7 @@ func (s *AppState) executeWorkflowDAG(
 				res.Output = fmt.Sprintf("Agent 节点「%s」执行完成", n.Label)
 				res.CostUSD = 0.02
 			} else {
-				nodeProvID := firstNonEmpty(n.Provider, provID, s.ActiveProv)
-				nodeModel := firstNonEmpty(n.Model, wfSnap.Defaults.Model, modelID, s.ActiveModel)
+				nodeProvID, nodeModel := resolveNodeModelFromSnap(n, provID, modelID, cfgSnap.Providers)
 				nodeEffort := firstNonEmpty(n.Effort, effort, "高")
 
 				var prov *Provider

@@ -23,11 +23,12 @@ func renderInspector(c *ui.Context, p theme.Palette, s *state.AppState, wf *work
 	ui.Column(c).FillWidth().Gap(10).Children(func() {
 		// Top 3-Tab Switcher: 配置 | 运行 I/O | ✨ AI 对话
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-			s.WfInspectorTab = widgets.Segmented(c, p, s.WfInspectorTab, 26, []widgets.SegItem{
+			s.WfInspectorTab = widgets.Segmented(c, p, s.WfInspectorTab, 24, []widgets.SegItem{
 				{ID: "config", Label: i18n.L("配置", "Config")},
 				{ID: "io", Label: i18n.L("运行 I/O", "Run I/O")},
 				{ID: "copilot", Label: i18n.L("✨ AI 对话", "✨ Copilot")},
-			}, true)
+			}, false)
+			ui.Spacer(c)
 			if widgets.IconBtn(c, p, "chevron-right", i18n.L("收起配置面板", "Collapse Inspector"), 24, p.Tx3, false).Clicked() {
 				s.WfInspectorOpen = false
 			}
@@ -112,7 +113,10 @@ func renderNodeConfigInspector(c *ui.Context, p theme.Palette, s *state.AppState
 	// Node Label
 	ui.Column(c).FillWidth().Gap(4).Children(func() {
 		ui.Text(c, i18n.L("节点名称", "Node Label")).FontSize(11.5).TextColor(p.Tx3)
-		ui.TextInput(c, &sel.Label).FillWidth().Label("节点名称")
+		c.Key("wf-node-lbl-" + wf.ID + "-" + sel.ID)
+		if ui.TextInput(c, &sel.Label).FillWidth().Label("节点名称").Changed() {
+			s.SaveWorkflows()
+		}
 	})
 
 	// Grouped {x} Variable Picker quick helper
@@ -291,40 +295,118 @@ func renderStartSchemaEditor(c *ui.Context, p theme.Palette, s *state.AppState, 
 
 func renderAgentNodeConfig(c *ui.Context, p theme.Palette, s *state.AppState, wf *workflow.Workflow, sel *workflow.Node) {
 	// 1. Provider & Model (supports inherited default, synced model, OR arbitrary custom model ID)
-	ui.Column(c).FillWidth().Gap(5).Children(func() {
-		ui.Text(c, i18n.L("模型服务商与模型 ID（留空继承工作流默认）", "Provider & Model ID (blank = inherit default)")).FontSize(11.5).TextColor(p.Tx3)
-		provOpts := []widgets.SelectOption{{Value: "", Label: i18n.L("继承全局/默认", "Inherit Default")}}
-		for _, pr := range s.Providers {
-			provOpts = append(provOpts, widgets.SelectOption{Value: pr.ID, Label: pr.Name})
-		}
-		sel.Provider = widgets.Select(c, p, sel.Provider, 276, provOpts, i18n.L("节点服务商", "Node Provider"))
+	wfDefProv, wfDefModel := s.ResolveWorkflowDefaultModel(wf, "", "")
+	effProvID, effModelID := s.ResolveWorkflowNodeModel(wf, *sel, "", "")
+	inheritProvName := wfDefProv
+	if pv := s.ProviderByID(wfDefProv); pv != nil {
+		inheritProvName = pv.Name
+	}
+	inheritModelLbl := s.ModelLabel(effProvID, wfDefModel)
+	if inheritModelLbl == "" {
+		inheritModelLbl = wfDefModel
+	}
 
-		// Model quick picker button + free-form custom model ID input
-		ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
-			ui.TextInput(c, &sel.Model).Grow(1).Placeholder(firstNonEmptyStr(wf.Defaults.Model, i18n.L("自定义模型 ID，如 deepseek-r1", "Custom model ID"))).Label("自定义模型 ID")
-			if widgets.IconBtn(c, p, "chevron-down", i18n.L("从已同步模型中选择", "Pick Synced Model"), 26, p.Tx2, false).Clicked() {
-				var items []state.ContextMenuItem
-				for _, pr := range s.Providers {
-					prov := pr
-					if sel.Provider != "" && prov.ID != sel.Provider {
-						continue
-					}
-					for _, m := range prov.Models {
-						mod := m
-						items = append(items, state.ContextMenuItem{
-							Icon:    "cpu",
-							Label:   prov.Name + " · " + mod.Label,
-							Checked: sel.Model == mod.ID,
-							OnClick: func() {
-								sel.Provider = prov.ID
-								sel.Model = mod.ID
-								s.SaveWorkflows()
-							},
-						})
-					}
+	ui.Column(c).FillWidth().Gap(6).Children(func() {
+		ui.Text(c, i18n.L("节点服务商与模型（留空跟随工作流/全局默认）", "Provider & Model (blank = inherit default)")).FontSize(11.5).TextColor(p.Tx3)
+		inheritLbl := i18n.L("跟随默认", "Inherit Default")
+		if inheritProvName != "" {
+			inheritLbl = fmt.Sprintf(i18n.L("跟随默认 (%s)", "Inherit (%s)"), inheritProvName)
+		}
+		provOpts := []widgets.SelectOption{{Value: "", Label: inheritLbl}}
+		for _, pr := range s.Providers {
+			lbl := pr.Name
+			if pr.Kind == "cli" && pr.Status == "missing" {
+				lbl += i18n.L("（未安装）", " (Not installed)")
+			}
+			provOpts = append(provOpts, widgets.SelectOption{Value: pr.ID, Label: lbl})
+		}
+		prevProv := sel.Provider
+		sel.Provider = widgets.Select(c, p, sel.Provider, 276, provOpts, i18n.L("节点服务商", "Node Provider"))
+		if sel.Provider != prevProv {
+			if sel.Model != "" && sel.Provider != "" && !s.ProviderOwnsModel(sel.Provider, sel.Model) {
+				sel.Model = ""
+			}
+			s.SaveWorkflows()
+		}
+
+		// Friendly 1-click model picker trigger
+		modelBtnLabel := ""
+		if strings.TrimSpace(sel.Model) == "" {
+			if inheritModelLbl != "" {
+				modelBtnLabel = fmt.Sprintf(i18n.L("跟随默认 (%s)", "Inherit (%s)"), inheritModelLbl)
+			} else {
+				modelBtnLabel = i18n.L("跟随默认模型", "Inherit Default Model")
+			}
+		} else {
+			modelBtnLabel = s.ModelLabel(effProvID, sel.Model)
+			if modelBtnLabel == "" {
+				modelBtnLabel = sel.Model
+			}
+		}
+		pickBtn := ui.ButtonBase(c).Height(28).FillWidth().Padding(0, 10).Radius(7).
+			Background(p.BgInput).Border(1, p.Line2).AlignItems(ui.Center).Gap(6).
+			Cursor(ui.CursorPointer).Label(i18n.L("选择节点模型", "Select Node Model"))
+		if pickBtn.Hovered() {
+			pickBtn.Border(1, p.Line3)
+		}
+		pickBtn.Children(func() {
+			widgets.Icon(c, "cpu", 13, p.Accent)
+			ui.Text(c, modelBtnLabel).FontSize(12).TextColor(p.Tx).SingleLine().Ellipsis("…").Grow(1)
+			widgets.Icon(c, "chevron-down", 13, p.Tx3)
+		})
+		if pickBtn.Clicked() {
+			var items []state.ContextMenuItem
+			items = append(items, state.ContextMenuItem{
+				Icon:    "rotate-ccw",
+				Label:   fmt.Sprintf(i18n.L("跟随默认 (%s · %s)", "Inherit Default (%s · %s)"), inheritProvName, firstNonEmptyStr(inheritModelLbl, "auto")),
+				Checked: sel.Provider == "" && sel.Model == "",
+				OnClick: func() {
+					sel.Provider = ""
+					sel.Model = ""
+					s.SaveWorkflows()
+				},
+			})
+			items = append(items, state.ContextMenuItem{Sep: true})
+			targetProv := sel.Provider
+			if targetProv == "" {
+				targetProv = wfDefProv
+			}
+			for _, pr := range s.Providers {
+				prov := pr
+				if sel.Provider != "" && prov.ID != sel.Provider {
+					continue
 				}
-				if len(items) > 0 {
-					s.OpenContextMenu(i18n.L("选择节点模型", "Select Node Model"), items)
+				if sel.Provider == "" && prov.ID != targetProv && prov.Status != "ok" {
+					continue
+				}
+				for _, m := range prov.Models {
+					mod := m
+					items = append(items, state.ContextMenuItem{
+						Icon:    "cpu",
+						Label:   prov.Name + " · " + mod.Label,
+						Checked: sel.Model == mod.ID && (sel.Provider == "" || sel.Provider == prov.ID),
+						OnClick: func() {
+							sel.Provider = prov.ID
+							sel.Model = mod.ID
+							s.SaveWorkflows()
+						},
+					})
+				}
+			}
+			s.OpenContextMenu(i18n.L("选择节点模型", "Select Node Model"), items)
+		}
+
+		// Optional free-form custom model ID input + quick reset button
+		ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+			c.Key("wf-node-model-" + wf.ID + "-" + sel.ID)
+			if ui.TextInput(c, &sel.Model).Grow(1).Placeholder(firstNonEmptyStr(effModelID, i18n.L("自定义模型 ID（留空继承）", "Custom model ID (blank=inherit)"))).Label("自定义模型 ID").Changed() {
+				s.SaveWorkflows()
+			}
+			if sel.Model != "" || sel.Provider != "" {
+				if widgets.IconBtn(c, p, "rotate-ccw", i18n.L("重置为跟随默认", "Reset to Inherit Default"), 24, p.Tx3, false).Clicked() {
+					sel.Provider = ""
+					sel.Model = ""
+					s.SaveWorkflows()
 				}
 			}
 		})
@@ -400,12 +482,16 @@ func renderAgentNodeConfig(c *ui.Context, p theme.Palette, s *state.AppState, wf
 	// 3. Effort & Subagent Role
 	ui.Column(c).FillWidth().Gap(4).Children(func() {
 		ui.Text(c, i18n.L("推理强度", "Reasoning Effort")).FontSize(11.5).TextColor(p.Tx3)
+		prevEff := sel.Effort
 		sel.Effort = widgets.Segmented(c, p, firstNonEmptyStr(sel.Effort, "高"), 24, []widgets.SegItem{
 			{ID: "低", Label: i18n.L("低", "Low")},
 			{ID: "中", Label: i18n.L("中", "Med")},
 			{ID: "高", Label: i18n.L("高", "High")},
 			{ID: "极高", Label: i18n.L("极高", "Max")},
 		}, false)
+		if sel.Effort != prevEff {
+			s.SaveWorkflows()
+		}
 	})
 
 	ui.Column(c).FillWidth().Gap(4).Children(func() {
@@ -1268,6 +1354,14 @@ func renderEdgeInspector(c *ui.Context, p theme.Palette, s *state.AppState, wf *
 
 func renderWorkflowInspector(c *ui.Context, p theme.Palette, s *state.AppState, wf *workflow.Workflow) {
 	issues := s.CachedWorkflowValidation(wf)
+	effProvID, effModelID := s.ResolveWorkflowDefaultModel(wf, "", "")
+	activeProvName := s.ActiveProv
+	if pv := s.ProviderByID(s.ActiveProv); pv != nil {
+		activeProvName = pv.Name
+	}
+	activeModelLbl := firstNonEmptyStr(s.ModelLabel(s.ActiveProv, s.ActiveModel), s.ActiveModel)
+	effModelLbl := firstNonEmptyStr(s.ModelLabel(effProvID, effModelID), effModelID)
+
 	ui.Column(c).FillWidth().Gap(10).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 			widgets.Icon(c, "workflow", 15, p.Accent)
@@ -1275,27 +1369,221 @@ func renderWorkflowInspector(c *ui.Context, p theme.Palette, s *state.AppState, 
 		})
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
 			ui.Text(c, i18n.L("工作流名称", "Workflow Name")).FontSize(11.5).TextColor(p.Tx3)
-			ui.TextInput(c, &wf.Name).FillWidth().Label("工作流名称")
+			c.Key("wf-cfg-name-" + wf.ID)
+			if ui.TextInput(c, &wf.Name).FillWidth().Label("工作流名称").Changed() {
+				s.SaveWorkflows()
+			}
 		})
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
 			ui.Text(c, i18n.L("工作流描述", "Description")).FontSize(11.5).TextColor(p.Tx3)
-			ui.TextArea(c, &wf.Desc).Height(64).FillWidth().Label("工作流描述")
-		})
-		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			ui.Text(c, i18n.L("默认模型", "Default Model")).FontSize(11.5).TextColor(p.Tx3)
-			ui.TextInput(c, &wf.Defaults.Model).FillWidth().Placeholder(s.ActiveModel).Label("工作流默认模型")
-		})
-		ui.Row(c).FillWidth().Gap(6).Children(func() {
-			cStr := strconv.Itoa(wf.Defaults.Concurrency)
-			ui.TextInput(c, &cStr).Grow(1).Placeholder("并发数").Label("并发数")
-			if v, err := strconv.Atoi(strings.TrimSpace(cStr)); err == nil && v > 0 && v <= 16 {
-				wf.Defaults.Concurrency = v
+			c.Key("wf-cfg-desc-" + wf.ID)
+			if ui.TextArea(c, &wf.Desc).Height(64).FillWidth().Label("工作流描述").Changed() {
+				s.SaveWorkflows()
 			}
-			capStr := strconv.FormatFloat(wf.Defaults.CostCapUSD, 'f', -1, 64)
-			ui.TextInput(c, &capStr).Grow(1).Placeholder("费用上限($)").Label("费用上限")
-			if f, err := strconv.ParseFloat(strings.TrimSpace(capStr), 64); err == nil && f >= 0 {
-				wf.Defaults.CostCapUSD = f
+		})
+
+		// Default Provider & Model Card (dropdown selector + custom ID + 1-click sync to all Agent nodes)
+		ui.Column(c).FillWidth().Padding(10).Radius(9).Background(p.BgCard).Border(1, p.Line).Gap(7).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+				widgets.Icon(c, "cpu", 13.5, p.Accent)
+				ui.Text(c, i18n.L("默认服务商与模型", "Default Provider & Model")).FontSize(11.5).FontWeight(600).TextColor(p.Tx).Grow(1)
+				if wf.Defaults.Provider != "" || wf.Defaults.Model != "" {
+					if widgets.Btn(c, p, widgets.BtnGhost, 20, "rotate-ccw", i18n.L("跟随全局", "Follow Global"), "").Clicked() {
+						s.PushWorkflowUndo(wf)
+						wf.Defaults.Provider = ""
+						wf.Defaults.Model = ""
+						s.SaveWorkflows()
+						s.Toast("ok", fmt.Sprintf(i18n.L("已设为跟随全局默认（%s · %s）", "Now following global default (%s · %s)"), activeProvName, activeModelLbl))
+					}
+				}
+			})
+
+			// Provider Select
+			ui.Column(c).FillWidth().Gap(3).Children(func() {
+				ui.Text(c, i18n.L("默认服务商 / CLI", "Default Provider / CLI")).FontSize(11).TextColor(p.Tx3)
+				provOpts := []widgets.SelectOption{
+					{Value: "", Label: fmt.Sprintf(i18n.L("跟随全局默认 (%s)", "Follow Global (%s)"), activeProvName)},
+				}
+				for _, pr := range s.Providers {
+					lbl := pr.Name
+					if pr.Kind == "cli" && pr.Status == "missing" {
+						lbl += i18n.L("（未安装）", " (Not installed)")
+					}
+					provOpts = append(provOpts, widgets.SelectOption{Value: pr.ID, Label: lbl})
+				}
+				prevProv := wf.Defaults.Provider
+				wf.Defaults.Provider = widgets.Select(c, p, wf.Defaults.Provider, 260, provOpts, i18n.L("工作流默认服务商", "Workflow Default Provider"))
+				if wf.Defaults.Provider != prevProv {
+					if wf.Defaults.Model != "" && wf.Defaults.Provider != "" && !s.ProviderOwnsModel(wf.Defaults.Provider, wf.Defaults.Model) {
+						wf.Defaults.Model = ""
+					}
+					s.SaveWorkflows()
+				}
+			})
+
+			// Model Picker Dropdown Button
+			ui.Column(c).FillWidth().Gap(3).Children(func() {
+				ui.Text(c, i18n.L("默认模型", "Default Model")).FontSize(11).TextColor(p.Tx3)
+				staleCrossProv := wf.Defaults.Provider == "" && strings.TrimSpace(wf.Defaults.Model) != "" && !s.ProviderOwnsModel(s.ActiveProv, wf.Defaults.Model)
+				displayLbl := ""
+				if strings.TrimSpace(wf.Defaults.Model) == "" {
+					if wf.Defaults.Provider == "" {
+						displayLbl = fmt.Sprintf(i18n.L("跟随全局默认 (%s)", "Follow Global (%s)"), activeModelLbl)
+					} else {
+						displayLbl = fmt.Sprintf(i18n.L("服务商默认 (%s)", "Provider Default (%s)"), firstNonEmptyStr(effModelLbl, "auto"))
+					}
+				} else if staleCrossProv {
+					displayLbl = fmt.Sprintf(i18n.L("跟随全局 (%s) · 旧值: %s", "Global (%s) · stale: %s"), activeModelLbl, wf.Defaults.Model)
+				} else {
+					displayLbl = firstNonEmptyStr(s.ModelLabel(effProvID, wf.Defaults.Model), wf.Defaults.Model)
+				}
+
+				pickBtn := ui.ButtonBase(c).Height(28).FillWidth().Padding(0, 10).Radius(7).
+					Background(p.BgInput).Border(1, p.Line2).AlignItems(ui.Center).Gap(6).
+					Cursor(ui.CursorPointer).Label(i18n.L("选择工作流默认模型", "Select Workflow Default Model"))
+				if pickBtn.Hovered() {
+					pickBtn.Border(1, p.Line3)
+				}
+				pickBtn.Children(func() {
+					ui.Text(c, displayLbl).FontSize(12).TextColor(p.Tx).SingleLine().Ellipsis("…").Grow(1)
+					widgets.Icon(c, "chevron-down", 13, p.Tx3)
+				})
+				if pickBtn.Clicked() {
+					var items []state.ContextMenuItem
+					items = append(items, state.ContextMenuItem{
+						Icon:    "sparkles",
+						Label:   fmt.Sprintf(i18n.L("跟随全局默认 (%s · %s)", "Follow Global (%s · %s)"), activeProvName, activeModelLbl),
+						Checked: wf.Defaults.Provider == "" && wf.Defaults.Model == "",
+						OnClick: func() {
+							s.PushWorkflowUndo(wf)
+							wf.Defaults.Provider = ""
+							wf.Defaults.Model = ""
+							s.SaveWorkflows()
+						},
+					})
+					items = append(items, state.ContextMenuItem{Sep: true})
+					// Show models for selected provider first (or all installed providers when following global)
+					for _, pr := range s.Providers {
+						prov := pr
+						if wf.Defaults.Provider != "" && prov.ID != wf.Defaults.Provider {
+							continue
+						}
+						if wf.Defaults.Provider == "" && prov.ID != s.ActiveProv && prov.Status != "ok" {
+							continue
+						}
+						for _, m := range prov.Models {
+							mod := m
+							items = append(items, state.ContextMenuItem{
+								Icon:    "cpu",
+								Label:   prov.Name + " · " + mod.Label,
+								Checked: effProvID == prov.ID && wf.Defaults.Model == mod.ID,
+								OnClick: func() {
+									s.PushWorkflowUndo(wf)
+									wf.Defaults.Provider = prov.ID
+									wf.Defaults.Model = mod.ID
+									s.SaveWorkflows()
+								},
+							})
+						}
+					}
+					s.OpenContextMenu(i18n.L("选择工作流默认模型", "Select Workflow Default Model"), items)
+				}
+
+				// Compact editable custom model ID input
+				ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+					c.Key("wf-cfg-model-" + wf.ID)
+					if ui.TextInput(c, &wf.Defaults.Model).Grow(1).Placeholder(firstNonEmptyStr(effModelID, i18n.L("留空自动跟随全局模型", "Blank = follow global model"))).Label("自定义默认模型 ID").Changed() {
+						s.SaveWorkflows()
+					}
+					if wf.Defaults.Model != "" {
+						if widgets.IconBtn(c, p, "x", i18n.L("清空以跟随全局默认", "Clear to follow global default"), 24, p.Tx3, false).Clicked() {
+							wf.Defaults.Model = ""
+							s.SaveWorkflows()
+						}
+					}
+				})
+
+				if staleCrossProv {
+					ui.Row(c).FillWidth().Padding(6, 8).Radius(6).Background(p.Yellow.Alpha(0.11)).Border(1, p.Yellow.Alpha(0.35)).AlignItems(ui.Center).Gap(6).Children(func() {
+						ui.Text(c, fmt.Sprintf(i18n.L("旧配置「%s」与当前全局「%s」不匹配", "Stale %q differs from active %q"), wf.Defaults.Model, activeModelLbl)).FontSize(10.5).TextColor(p.Yellow).Grow(1)
+						if widgets.Btn(c, p, widgets.BtnDefault, 20, "check", i18n.L("跟随全局", "Sync"), "").Clicked() {
+							s.PushWorkflowUndo(wf)
+							wf.Defaults.Provider = ""
+							wf.Defaults.Model = ""
+							s.SaveWorkflows()
+							s.Toast("ok", fmt.Sprintf(i18n.L("已重置为跟随全局默认（%s）", "Reset to global default (%s)"), activeModelLbl))
+						}
+					})
+				}
+			})
+
+			// Batch action: make all Agent nodes in this workflow inherit the workflow default
+			agentCount := 0
+			pinnedCount := 0
+			for _, nd := range wf.Nodes {
+				if nd.Type == "agent" {
+					agentCount++
+					if nd.Provider != "" || nd.Model != "" {
+						pinnedCount++
+					}
+				}
 			}
+			if agentCount > 0 {
+				btnLbl := fmt.Sprintf(i18n.L("统一全部 %d 个 Agent 节点跟随此默认", "Apply Default to All %d Agent Nodes"), agentCount)
+				if pinnedCount == 0 {
+					btnLbl = fmt.Sprintf(i18n.L("全部 %d 个 Agent 节点已跟随工作流默认", "All %d Agent Nodes Inherit Workflow Default"), agentCount)
+				}
+				if widgets.Btn(c, p, widgets.BtnDefault, 24, "layers", btnLbl, "").Clicked() && pinnedCount > 0 {
+					s.PushWorkflowUndo(wf)
+					for i := range wf.Nodes {
+						if wf.Nodes[i].Type == "agent" {
+							wf.Nodes[i].Provider = ""
+							wf.Nodes[i].Model = ""
+						}
+					}
+					s.SaveWorkflows()
+					s.Toast("ok", fmt.Sprintf(i18n.L("已将 %d 个 Agent 节点统一为跟随工作流默认（%s）", "Updated %d Agent nodes to inherit workflow default (%s)"), pinnedCount, effModelLbl))
+				}
+			}
+		})
+
+		// Concurrency stepper + Cost cap input (with clear labels & smooth editing!)
+		ui.Row(c).FillWidth().Gap(8).Children(func() {
+			ui.Column(c).Grow(1).Gap(4).Children(func() {
+				ui.Text(c, i18n.L("最大并发数", "Concurrency")).FontSize(11.5).TextColor(p.Tx3)
+				conc := max(1, wf.Defaults.Concurrency)
+				ui.Row(c).FillWidth().Height(28).Radius(7).Background(p.BgInput).Border(1, p.Line2).AlignItems(ui.Center).Padding(0, 4).Children(func() {
+					if widgets.IconBtn(c, p, "minus", i18n.L("减少并发", "Decrease Concurrency"), 22, p.Tx2, false).Clicked() && conc > 1 {
+						wf.Defaults.Concurrency = conc - 1
+						s.SaveWorkflows()
+					}
+					ui.Box(c).Grow(1).Center().Children(func() {
+						ui.Text(c, strconv.Itoa(conc)).Font("monospace").FontSize(12.5).FontWeight(600).TextColor(p.Tx).SingleLine()
+					})
+					if widgets.IconBtn(c, p, "plus", i18n.L("增加并发", "Increase Concurrency"), 22, p.Tx2, false).Clicked() && conc < 16 {
+						wf.Defaults.Concurrency = conc + 1
+						s.SaveWorkflows()
+					}
+				})
+			})
+			ui.Column(c).Grow(1).Gap(4).Children(func() {
+				ui.Text(c, i18n.L("费用上限 ($)", "Cost Cap ($)")).FontSize(11.5).TextColor(p.Tx3)
+				if s.WfCostCapWfID != wf.ID {
+					s.WfCostCapWfID = wf.ID
+					s.WfCostCapDraft = strconv.FormatFloat(wf.Defaults.CostCapUSD, 'f', -1, 64)
+				}
+				c.Key("wf-cfg-cap-" + wf.ID)
+				if ui.TextInput(c, &s.WfCostCapDraft).FillWidth().Placeholder("0 = 无上限").Label("费用上限").Changed() {
+					trimmed := strings.TrimSpace(s.WfCostCapDraft)
+					if trimmed == "" {
+						wf.Defaults.CostCapUSD = 0
+						s.SaveWorkflows()
+					} else if f, err := strconv.ParseFloat(trimmed, 64); err == nil && f >= 0 {
+						wf.Defaults.CostCapUSD = f
+						s.SaveWorkflows()
+					}
+				}
+			})
 		})
 
 		// Static validation summary

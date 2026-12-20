@@ -60,6 +60,7 @@ func (a *App) LoadPersistedLayout() {
 	a.State.LoadComputerUse()
 	a.State.LoadVoice()
 	a.State.LoadCachedCLIModels()
+	a.State.LoadActiveAgentPrefs()
 	a.State.RefreshAllCLIModelsAsync()
 }
 

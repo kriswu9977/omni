@@ -21,6 +21,8 @@ struct ShotSpec: Codable {
     let subtitle: String?
     let transition: String?
     let keyframe_path: String?
+    let video_clip_path: String?
+    let continuity_mode: String?
     let start_time_sec: Double?
     let end_time_sec: Double?
 }
@@ -441,6 +443,188 @@ func drawKenBurnsImage(_ ctx: CGContext, img: CGImage, w: CGFloat, h: CGFloat, p
     ctx.draw(img, in: CGRect(x: drawX, y: drawY, width: drawW, height: drawH))
 }
 
+func drawAspectFillImage(_ ctx: CGContext, img: CGImage, w: CGFloat, h: CGFloat) {
+    let imgW = CGFloat(img.width)
+    let imgH = CGFloat(img.height)
+    let scaleFill = max(w / max(1, imgW), h / max(1, imgH))
+    let drawW = imgW * scaleFill
+    let drawH = imgH * scaleFill
+    let drawX = (w - drawW) * 0.5
+    let drawY = (h - drawH) * 0.5
+    ctx.draw(img, in: CGRect(x: drawX, y: drawY, width: drawW, height: drawH))
+}
+
+final class VideoClipFrameReader {
+    let durationSec: Double
+    private let reader: AVAssetReader
+    private let output: AVAssetReaderTrackOutput
+    private var curImg: CGImage?
+    private var curPTS: Double = 0
+    private var nextImg: CGImage?
+    private var nextPTS: Double = -1
+    private var eof = false
+
+    init?(path: String) {
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+        guard let track = asset.tracks(withMediaType: .video).first else { return nil }
+        let dur = CMTimeGetSeconds(asset.duration)
+        self.durationSec = dur.isFinite && dur > 0 ? dur : 0
+        guard let r = try? AVAssetReader(asset: asset) else { return nil }
+        let attrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
+        ]
+        let out = AVAssetReaderTrackOutput(track: track, outputSettings: attrs)
+        out.alwaysCopiesSampleData = false
+        guard r.canAdd(out) else { return nil }
+        r.add(out)
+        guard r.startReading() else { return nil }
+        self.reader = r
+        self.output = out
+        if let first = Self.readNextFrame(from: out) {
+            self.curImg = first.0
+            self.curPTS = first.1
+            if let second = Self.readNextFrame(from: out) {
+                self.nextImg = second.0
+                self.nextPTS = second.1
+            } else {
+                self.eof = true
+            }
+        } else {
+            r.cancelReading()
+            return nil
+        }
+    }
+
+    private static func readNextFrame(from output: AVAssetReaderTrackOutput) -> (CGImage, Double)? {
+        while let sb = output.copyNextSampleBuffer() {
+            guard let pb = CMSampleBufferGetImageBuffer(sb) else { continue }
+            let ptsTime = CMSampleBufferGetPresentationTimeStamp(sb)
+            let pts = CMTimeGetSeconds(ptsTime)
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            guard let baseAddr = CVPixelBufferGetBaseAddress(pb) else { continue }
+            let w = CVPixelBufferGetWidth(pb)
+            let h = CVPixelBufferGetHeight(pb)
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            guard w > 0, h > 0, bpr > 0 else { continue }
+            let data = Data(bytes: baseAddr, count: bpr * h)
+            guard let provider = CGDataProvider(data: data as CFData) else { continue }
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let bmp = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue)
+            if let img = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bpr, space: cs, bitmapInfo: bmp, provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) {
+                return (img, pts.isFinite ? pts : 0)
+            }
+        }
+        return nil
+    }
+
+    func frame(atSourceTime tSrc: Double) -> CGImage? {
+        while !eof, let nImg = nextImg, nextPTS <= tSrc + 0.004 {
+            curImg = nImg
+            curPTS = nextPTS
+            if let more = Self.readNextFrame(from: output) {
+                nextImg = more.0
+                nextPTS = more.1
+            } else {
+                nextImg = nil
+                eof = true
+            }
+        }
+        return curImg
+    }
+
+    func close() {
+        reader.cancelReading()
+    }
+}
+
+func extractLastFrame(videoPath: String, outPNG: String) throws -> ComposerOutput {
+    guard FileManager.default.fileExists(atPath: videoPath) else {
+        throw NSError(domain: "OmniComposer", code: 30, userInfo: [NSLocalizedDescriptionKey: "video file not found: \(videoPath)"])
+    }
+    let asset = AVURLAsset(url: URL(fileURLWithPath: videoPath))
+    let dur = CMTimeGetSeconds(asset.duration)
+    let safeDur = (dur.isFinite && dur > 0) ? dur : 0
+    let gen = AVAssetImageGenerator(asset: asset)
+    gen.appliesPreferredTrackTransform = true
+    gen.requestedTimeToleranceBefore = CMTime(seconds: 0.25, preferredTimescale: 600)
+    gen.requestedTimeToleranceAfter = .zero
+
+    let candidates: [CMTime] = [
+        CMTime(seconds: max(0.0, safeDur - 0.04), preferredTimescale: 600),
+        CMTime(seconds: max(0.0, safeDur - 0.15), preferredTimescale: 600),
+        .zero
+    ]
+    var extracted: CGImage?
+    var lastErr: Error?
+    for (idx, ts) in candidates.enumerated() {
+        if idx > 0 {
+            gen.requestedTimeToleranceBefore = .positiveInfinity
+            gen.requestedTimeToleranceAfter = .positiveInfinity
+        }
+        do {
+            let img = try gen.copyCGImage(at: ts, actualTime: nil)
+            extracted = img
+            break
+        } catch {
+            lastErr = error
+        }
+    }
+    guard let cgImg = extracted else {
+        throw lastErr ?? NSError(domain: "OmniComposer", code: 31, userInfo: [NSLocalizedDescriptionKey: "failed to extract last frame"])
+    }
+    try savePNG(cgImg, to: outPNG)
+    let attrs = try FileManager.default.attributesOfItem(atPath: outPNG)
+    let sz = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+    return ComposerOutput(
+        ok: true,
+        output: outPNG,
+        cover: nil,
+        duration: safeDur,
+        size_bytes: sz,
+        width: cgImg.width,
+        height: cgImg.height,
+        fps: 0,
+        shots: 1,
+        error: nil
+    )
+}
+
+func probeVideo(videoPath: String) throws -> ComposerOutput {
+    guard FileManager.default.fileExists(atPath: videoPath) else {
+        throw NSError(domain: "OmniComposer", code: 32, userInfo: [NSLocalizedDescriptionKey: "video file not found: \(videoPath)"])
+    }
+    let asset = AVURLAsset(url: URL(fileURLWithPath: videoPath))
+    let dur = CMTimeGetSeconds(asset.duration)
+    let safeDur = (dur.isFinite && dur > 0) ? dur : 0
+    var w = 0
+    var h = 0
+    var fps = 0
+    if let vt = asset.tracks(withMediaType: .video).first {
+        let transformed = vt.naturalSize.applying(vt.preferredTransform)
+        w = Int(abs(transformed.width).rounded())
+        h = Int(abs(transformed.height).rounded())
+        if vt.nominalFrameRate > 0 {
+            fps = Int(vt.nominalFrameRate.rounded())
+        }
+    }
+    let attrs = try FileManager.default.attributesOfItem(atPath: videoPath)
+    let sz = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+    return ComposerOutput(
+        ok: true,
+        output: videoPath,
+        cover: nil,
+        duration: safeDur,
+        size_bytes: sz,
+        width: w,
+        height: h,
+        fps: fps,
+        shots: 1,
+        error: nil
+    )
+}
+
 func drawSubtitleOverlay(_ ctx: CGContext, w: CGFloat, h: CGFloat, shot: ShotSpec, pal: MoodPalette, alpha: CGFloat) {
     let rawSub = (shot.subtitle ?? shot.dialogue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     if rawSub.isEmpty || alpha <= 0.01 { return }
@@ -563,29 +747,53 @@ func composeDramaMP4(manifest: DramaManifest) throws -> ComposerOutput {
     let fh = CGFloat(h)
     let globalPal = paletteForMood(manifest.mood ?? "suspense", shotIdx: 1)
 
-    // Render all shots sequentially
+    // Render all shots sequentially (using real AI MP4 video clips when present, falling back to Ken Burns keyframes)
+    var prevEndFrame: CGImage? = nil
+    var prevWasVideoClip = false
     for (sIdx, shot) in manifest.shots.enumerated() {
         let shotFrames = max(fps, Int((shot.duration_sec * Double(fps)).rounded()))
+        let shotDur = max(0.5, shot.duration_sec)
         let img = shotImages[sIdx]
-        let prevImg = sIdx > 0 ? shotImages[sIdx - 1] : nil
+        let prevImg = prevEndFrame ?? (sIdx > 0 ? shotImages[sIdx - 1] : nil)
         let pal = paletteForMood(shot.mood ?? manifest.mood ?? "suspense", shotIdx: shot.index)
         let move = shot.camera_move ?? "zoom_in"
         let trans = (shot.transition ?? "fade").lowercased()
-        let xfadeFrames = min(10, shotFrames / 5)
+        let isChainTail = (shot.continuity_mode?.lowercased() == "chain_tail")
+        let xfadeFrames = isChainTail ? 0 : min(10, shotFrames / 5)
+
+        let clipReader: VideoClipFrameReader? = {
+            guard let vp = shot.video_clip_path, !vp.isEmpty else { return nil }
+            return VideoClipFrameReader(path: vp)
+        }()
+        var lastRenderedFrame: CGImage? = img
 
         for f in 0..<shotFrames {
             try autoreleasepool {
                 let progress = CGFloat(f) / CGFloat(max(1, shotFrames - 1))
+                let frameFromClip: CGImage? = {
+                    guard let reader = clipReader else { return nil }
+                    let tOut = Double(f) / Double(fps)
+                    let clipDur = reader.durationSec
+                    let tSrc = (clipDur > 0.1 && clipDur < shotDur && (shotDur / clipDur) <= 1.11)
+                        ? (tOut * (clipDur / shotDur))
+                        : tOut
+                    return reader.frame(atSourceTime: tSrc)
+                }()
+                if let fc = frameFromClip {
+                    lastRenderedFrame = fc
+                }
                 try appendFrame { ctx in
                     ctx.setFillColor(makeCGColor((0.02, 0.03, 0.05)))
                     ctx.fill(CGRect(x: 0, y: 0, width: fw, height: fh))
 
-                    if let cur = img {
+                    if let fc = frameFromClip {
+                        drawAspectFillImage(ctx, img: fc, w: fw, h: fh)
+                    } else if let cur = img {
                         drawKenBurnsImage(ctx, img: cur, w: fw, h: fh, progress: progress, move: move)
                     }
 
-                    // Cross-dissolve or flash transition from previous shot
-                    if sIdx > 0 && f < xfadeFrames {
+                    // Cross-dissolve or flash transition on scene boundaries (skipped on frame-accurate chain_tail cuts)
+                    if sIdx > 0 && f < xfadeFrames && !isChainTail {
                         let t = CGFloat(f) / CGFloat(max(1, xfadeFrames))
                         if trans == "flash" {
                             ctx.setFillColor(makeCGColor((1, 1, 1), alpha: (1.0 - t) * 0.72))
@@ -593,7 +801,11 @@ func composeDramaMP4(manifest: DramaManifest) throws -> ComposerOutput {
                         } else if let prev = prevImg {
                             ctx.saveGState()
                             ctx.setAlpha(1.0 - t)
-                            drawKenBurnsImage(ctx, img: prev, w: fw, h: fh, progress: 1.0, move: "zoom_in")
+                            if prevWasVideoClip {
+                                drawAspectFillImage(ctx, img: prev, w: fw, h: fh)
+                            } else {
+                                drawKenBurnsImage(ctx, img: prev, w: fw, h: fh, progress: 1.0, move: "zoom_in")
+                            }
                             ctx.restoreGState()
                         }
                     }
@@ -640,6 +852,9 @@ func composeDramaMP4(manifest: DramaManifest) throws -> ComposerOutput {
                 }
             }
         }
+        clipReader?.close()
+        prevEndFrame = lastRenderedFrame
+        prevWasVideoClip = (clipReader != nil)
     }
 
     // Closing cliffhanger outro card (1.6 seconds)
@@ -735,12 +950,30 @@ struct OmniVideoComposerMain {
     static func main() {
         let args = CommandLine.arguments
         guard args.count >= 3 else {
-            fputs("usage: omni-video-composer <keyframes|compose> <manifest.json>\n", stderr)
+            fputs("usage: omni-video-composer <keyframes|compose|lastframe|probe> <path> [outPath]\n", stderr)
             exit(2)
         }
         let cmd = args[1]
-        let manifestPath = args[2]
         do {
+            if cmd == "lastframe" {
+                guard args.count >= 4 else {
+                    fputs("usage: omni-video-composer lastframe <video.mp4> <out.png>\n", stderr)
+                    exit(2)
+                }
+                let res = try extractLastFrame(videoPath: args[2], outPNG: args[3])
+                let json = try JSONEncoder().encode(res)
+                FileHandle.standardOutput.write(json)
+                FileHandle.standardOutput.write(Data("\n".utf8))
+                return
+            }
+            if cmd == "probe" {
+                let res = try probeVideo(videoPath: args[2])
+                let json = try JSONEncoder().encode(res)
+                FileHandle.standardOutput.write(json)
+                FileHandle.standardOutput.write(Data("\n".utf8))
+                return
+            }
+            let manifestPath = args[2]
             let raw = try Data(contentsOf: URL(fileURLWithPath: manifestPath))
             let manifest = try JSONDecoder().decode(DramaManifest.self, from: raw)
             if cmd == "keyframes" {

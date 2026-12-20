@@ -20,7 +20,8 @@ var (
 
 // Defaults holds workflow-wide defaults (§4.19).
 type Defaults struct {
-	Model       string  `yaml:"model" json:"model"`
+	Provider    string  `yaml:"provider,omitempty" json:"provider,omitempty"`
+	Model       string  `yaml:"model,omitempty" json:"model,omitempty"`
 	Concurrency int     `yaml:"concurrency" json:"concurrency"`
 	CostCapUSD  float64 `yaml:"costCapUSD" json:"costCapUSD"`
 }
@@ -413,7 +414,7 @@ func NormalizeWorkflow(wf *Workflow) {
 	upgradedFirstTrigger := false
 	for i := range wf.Nodes {
 		n := &wf.Nodes[i]
-		// 0. Upgrade legacy v1 short-drama or explicit manual-input triggers so they pause for user story/topic input.
+		// 0. Upgrade legacy v1/v2 short-drama or explicit manual-input triggers so they pause for user story/duration input.
 		if n.Type == "trigger" && !upgradedFirstTrigger {
 			upgradedFirstTrigger = true
 			if len(n.InputSchema) == 0 {
@@ -432,6 +433,36 @@ func NormalizeWorkflow(wf *Workflow) {
 					lowLbl := strings.ToLower(n.Label)
 					if strings.Contains(n.Label, "输入") || strings.Contains(lowLbl, "input") || strings.Contains(lowLbl, "brief") {
 						n.WaitForInput = true
+					}
+				}
+			}
+			// Ensure saved AI short-drama workflows also expose duration budgeting & continuity parameters
+			if isDrama {
+				hasField := func(name string) bool {
+					for _, f := range n.InputSchema {
+						if strings.EqualFold(strings.TrimSpace(f.Name), name) {
+							return true
+						}
+					}
+					return false
+				}
+				extra := []VarField{
+					{Name: "target_duration", Type: "string", Default: "150s", Description: "目标总时长（如 2m / 2.5m / 3m / 120s / 180s，系统自动按总时长拆段拼接）"},
+					{Name: "clip_duration_range", Type: "string", Default: "5-10s", Description: "单段视频时长范围（严格约束在 1-15s 内，如 5-10s 或 6-12s）"},
+					{Name: "continuity_mode", Type: "string", Default: "tail_chain", Description: "片段连贯模式：tail_chain（同场次尾帧链式接续，推荐）| flf2v | fast_parallel"},
+				}
+				for _, ef := range extra {
+					if !hasField(ef.Name) {
+						// Insert right after topic (index 1) so duration controls stay front-and-center
+						if len(n.InputSchema) >= 1 {
+							pos := 1
+							for pos < len(n.InputSchema) && (n.InputSchema[pos].Name == "target_duration" || n.InputSchema[pos].Name == "clip_duration_range" || n.InputSchema[pos].Name == "continuity_mode") {
+								pos++
+							}
+							n.InputSchema = append(n.InputSchema[:pos], append([]VarField{ef}, n.InputSchema[pos:]...)...)
+						} else {
+							n.InputSchema = append(n.InputSchema, ef)
+						}
 					}
 				}
 			}

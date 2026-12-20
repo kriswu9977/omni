@@ -225,4 +225,32 @@ func TestNormalizeLegacyShortDramaAddsStartInputSchema(t *testing.T) {
 	if NodeNeedsStartInput(cronNode) {
 		t.Fatalf("scheduled cron trigger with optional default fields must NOT block for manual start input")
 	}
+
+	// Verify upgraded short-drama trigger also gained target_duration, clip_duration_range, continuity_mode
+	wantFields := map[string]bool{"topic": false, "target_duration": false, "clip_duration_range": false, "continuity_mode": false}
+	for _, f := range legacy.Nodes[0].InputSchema {
+		if _, ok := wantFields[f.Name]; ok {
+			wantFields[f.Name] = true
+		}
+	}
+	for k, ok := range wantFields {
+		if !ok {
+			t.Fatalf("expected upgraded legacy short-drama trigger to include %q, got %+v", k, legacy.Nodes[0].InputSchema)
+		}
+	}
+
+	// Verify fresh ai_short_drama preset template exposes duration/continuity schema and FLF2V video node
+	wf := InstantiateTemplate("ai_short_drama", "wf_drama_v2", "", "", "高")
+	if wf == nil || len(wf.Nodes) != 16 {
+		t.Fatalf("expected 16-node ai_short_drama template, got %+v", wf)
+	}
+	foundVideoFLF := false
+	for _, nd := range wf.Nodes {
+		if nd.ID == "n10" && nd.ToolCfg != nil && nd.ToolCfg.Kind == "video_gen" && nd.ToolCfg.VideoMode == "flf2v" {
+			foundVideoFLF = true
+		}
+	}
+	if !foundVideoFLF {
+		t.Fatalf("expected n10 in ai_short_drama template to default to flf2v tail-chained mode")
+	}
 }

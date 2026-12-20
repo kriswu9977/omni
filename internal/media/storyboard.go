@@ -3,6 +3,7 @@ package media
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,61 +14,74 @@ import (
 
 // ShotSpec describes one camera shot in a 9:16 vertical AI short drama episode.
 type ShotSpec struct {
-	ID            string   `json:"id"`
-	Index         int      `json:"index"`
-	Title         string   `json:"title"`
-	Scene         string   `json:"scene,omitempty"`
-	SceneID       string   `json:"scene_id,omitempty"`
-	CharacterIDs  []string `json:"character_ids,omitempty"` //出镜角色 ID 列表（用于自动绑定定妆参考图）
-	Framing       string   `json:"framing,omitempty"`       // 特写 / 中景 / 全景 / 仰拍
-	CameraMove    string   `json:"camera_move,omitempty"`   // zoom_in | zoom_out | pan_left | pan_right | tilt_up | static
-	DurationSec   float64  `json:"duration_sec"`            // target duration in seconds (expanded automatically to fit TTS audio)
-	VisualPrompt  string   `json:"visual_prompt"`           // bilingual visual prompt for AI image/video generation
-	Mood          string   `json:"mood,omitempty"`          // suspense | romance | action | warm | ancient | cyber
-	Speaker       string   `json:"speaker,omitempty"`       // character name or "旁白"
-	SpeakerID     string   `json:"speaker_id,omitempty"`    // CharacterAsset.ID or "narrator"
-	VoiceGender   string   `json:"voice_gender,omitempty"`  // female | male | narrator
-	Emotion       string   `json:"emotion,omitempty"`       // tense | whisper | angry | crying | calm
-	Dialogue      string   `json:"dialogue,omitempty"`      // spoken line + burned-in subtitle
-	Subtitle      string   `json:"subtitle,omitempty"`      // optional override subtitle text
-	SFXCues       []string `json:"sfx_cues,omitempty"`      // sound effect triggers e.g. ["rain_heavy","door_slam"]
-	Transition    string   `json:"transition,omitempty"`    // cut | fade | flash
-	KeyframePath  string   `json:"keyframe_path,omitempty"`
-	VideoClipPath string   `json:"video_clip_path,omitempty"` // I2V or FFmpeg motion clip path
-	LipSyncPath   string   `json:"lipsync_path,omitempty"`
-	AudioPath     string   `json:"audio_path,omitempty"`
-	AudioDurSec   float64  `json:"audio_dur_sec,omitempty"`
-	StartTimeSec  float64  `json:"start_time_sec,omitempty"`
-	EndTimeSec    float64  `json:"end_time_sec,omitempty"`
-	QAScore       int      `json:"qa_score,omitempty"`
-	QAIssues      []string `json:"qa_issues,omitempty"`
-	NeedsReroll   bool     `json:"needs_reroll,omitempty"`
-	PromptHash    string   `json:"prompt_hash,omitempty"`
+	ID             string   `json:"id"`
+	Index          int      `json:"index"`
+	Title          string   `json:"title"`
+	Scene          string   `json:"scene,omitempty"`
+	SceneID        string   `json:"scene_id,omitempty"`
+	SceneGroup     string   `json:"scene_group,omitempty"`     // contiguous scene group ID for tail-frame chaining
+	ContinuityMode string   `json:"continuity_mode,omitempty"` // "chain_tail" | "cut_same_scene" | "scene_switch"
+	CharacterIDs   []string `json:"character_ids,omitempty"`   // 出镜角色 ID 列表（用于自动绑定定妆参考图）
+	WardrobeState  string   `json:"wardrobe_state,omitempty"`  // 服饰/道具连续状态（如「外套淋湿、左手握U盘」）
+	LightingAnchor string   `json:"lighting_anchor,omitempty"` // 场景光影与色调方向锚点
+	Framing        string   `json:"framing,omitempty"`         // 特写 / 中景 / 全景 / 仰拍
+	CameraMove     string   `json:"camera_move,omitempty"`     // zoom_in | zoom_out | pan_left | pan_right | tilt_up | static
+	DurationSec    float64  `json:"duration_sec"`              // target clip duration in seconds (strictly bounded within 1..15s)
+	VisualPrompt   string   `json:"visual_prompt"`             // bilingual visual prompt for AI image/video generation
+	EndFramePrompt string   `json:"end_frame_prompt,omitempty"` // optional end-frame pose/action anchor for FLF2V continuity
+	Mood           string   `json:"mood,omitempty"`            // suspense | romance | action | warm | ancient | cyber
+	Speaker        string   `json:"speaker,omitempty"`         // character name or "旁白"
+	SpeakerID      string   `json:"speaker_id,omitempty"`      // CharacterAsset.ID or "narrator"
+	VoiceGender    string   `json:"voice_gender,omitempty"`    // female | male | narrator
+	Emotion        string   `json:"emotion,omitempty"`         // tense | whisper | angry | crying | calm
+	Dialogue       string   `json:"dialogue,omitempty"`        // spoken line + burned-in subtitle
+	Subtitle       string   `json:"subtitle,omitempty"`        // optional override subtitle text
+	SFXCues        []string `json:"sfx_cues,omitempty"`        // sound effect triggers e.g. ["rain_heavy","door_slam"]
+	Transition     string   `json:"transition,omitempty"`      // cut | fade | flash
+	KeyframePath   string   `json:"keyframe_path,omitempty"`
+	TailFramePath  string   `json:"tail_frame_path,omitempty"` // previous clip's extracted last frame used as FLF2V/I2V first frame
+	VideoClipPath  string   `json:"video_clip_path,omitempty"` // I2V/FLF2V or FFmpeg motion clip path
+	ActualDurSec   float64  `json:"actual_dur_sec,omitempty"`  // probed actual duration of VideoClipPath
+	LipSyncPath    string   `json:"lipsync_path,omitempty"`
+	AudioPath      string   `json:"audio_path,omitempty"`
+	AudioDurSec    float64  `json:"audio_dur_sec,omitempty"`
+	StartTimeSec   float64  `json:"start_time_sec,omitempty"`
+	EndTimeSec     float64  `json:"end_time_sec,omitempty"`
+	QAScore        int      `json:"qa_score,omitempty"`
+	QAIssues       []string `json:"qa_issues,omitempty"`
+	NeedsReroll    bool     `json:"needs_reroll,omitempty"`
+	PromptHash     string   `json:"prompt_hash,omitempty"`
 }
 
 // DramaStoryboard is the canonical structured production manifest consumed by Omni's media pipeline.
 type DramaStoryboard struct {
-	SeriesID         string           `json:"series_id,omitempty"`
-	Title            string           `json:"title"`
-	Episode          string           `json:"episode"`
-	EpisodeNo        int              `json:"episode_no,omitempty"`
-	Genre            string           `json:"genre"`
-	Mood             string           `json:"mood"`
-	Aspect           string           `json:"aspect"` // "9:16"
-	Width            int              `json:"width"`
-	Height           int              `json:"height"`
-	FPS              int              `json:"fps"`
-	HookLine         string           `json:"hook_line,omitempty"`
-	OutroLine        string           `json:"outro_line,omitempty"`
-	Characters       []CharacterAsset `json:"characters,omitempty"`
-	Scenes           []SceneAsset     `json:"scenes,omitempty"`
-	Shots            []ShotSpec       `json:"shots"`
-	MasterAudio      string           `json:"master_audio,omitempty"`
-	SubtitleSRT      string           `json:"subtitle_srt,omitempty"`
-	SubtitleASS      string           `json:"subtitle_ass,omitempty"`
-	OutputMP4        string           `json:"output_mp4,omitempty"`
-	CoverPNG         string           `json:"cover_png,omitempty"`
-	JianyingDraftDir string           `json:"jianying_draft_dir,omitempty"`
+	SeriesID           string           `json:"series_id,omitempty"`
+	Title              string           `json:"title"`
+	Episode            string           `json:"episode"`
+	EpisodeNo          int              `json:"episode_no,omitempty"`
+	Genre              string           `json:"genre"`
+	Mood               string           `json:"mood"`
+	Aspect             string           `json:"aspect"` // "9:16"
+	Width              int              `json:"width"`
+	Height             int              `json:"height"`
+	FPS                int              `json:"fps"`
+	TargetDurationSec  float64          `json:"target_duration_sec,omitempty"` // desired total episode duration (e.g. 120s / 150s / 180s)
+	ClipMinSec         float64          `json:"clip_min_sec,omitempty"`        // single video clip min duration (1..15s)
+	ClipMaxSec         float64          `json:"clip_max_sec,omitempty"`        // single video clip max duration (1..15s)
+	ContinuityStrategy string           `json:"continuity_strategy,omitempty"` // "tail_chain" | "flf2v" | "fast_parallel"
+	PlannedDurationSec float64          `json:"planned_duration_sec,omitempty"`
+	ActualDurationSec  float64          `json:"actual_duration_sec,omitempty"`
+	HookLine           string           `json:"hook_line,omitempty"`
+	OutroLine          string           `json:"outro_line,omitempty"`
+	Characters         []CharacterAsset `json:"characters,omitempty"`
+	Scenes             []SceneAsset     `json:"scenes,omitempty"`
+	Shots              []ShotSpec       `json:"shots"`
+	MasterAudio        string           `json:"master_audio,omitempty"`
+	SubtitleSRT        string           `json:"subtitle_srt,omitempty"`
+	SubtitleASS        string           `json:"subtitle_ass,omitempty"`
+	OutputMP4          string           `json:"output_mp4,omitempty"`
+	CoverPNG           string           `json:"cover_png,omitempty"`
+	JianyingDraftDir   string           `json:"jianying_draft_dir,omitempty"`
 }
 
 var (
@@ -204,8 +218,8 @@ func tryParseStoryboardJSON(raw string) *DramaStoryboard {
 
 func shotFromMap(idx int, m map[string]any) ShotSpec {
 	dur := anyFloat(m, "duration_sec", "duration", "seconds", "len")
-	if dur <= 0 || dur > 15 {
-		dur = 4.0
+	if dur <= 0 || dur > 120 {
+		dur = 6.0
 	}
 	prompt := anyStr(m, "visual_prompt", "prompt", "image_prompt", "visual", "description", "scene_desc", "画面")
 	dialogue := anyStr(m, "dialogue", "voiceover", "line", "lines", "text", "narration", "台词", "对白", "旁白")
@@ -213,26 +227,40 @@ func shotFromMap(idx int, m map[string]any) ShotSpec {
 	if title == "" {
 		title = fmt.Sprintf("镜头 %02d", idx)
 	}
+	contMode := normalizeContinuityMode(anyStr(m, "continuity_mode", "continuity", "连贯方式"))
+	trans := anyStr(m, "transition", "转场")
+	if trans == "" {
+		if contMode == "chain_tail" {
+			trans = "cut"
+		} else {
+			trans = "fade"
+		}
+	}
 	return ShotSpec{
-		ID:           firstNonEmptyStr(anyStr(m, "id", "shot_id"), fmt.Sprintf("shot_%02d", idx)),
-		Index:        idx,
-		Title:        title,
-		Scene:        anyStr(m, "scene", "location", "setting"),
-		SceneID:      anyStr(m, "scene_id", "sceneId"),
-		CharacterIDs: anyStrSlice(m, "character_ids", "characterIds", "characters"),
-		Framing:      firstNonEmptyStr(anyStr(m, "framing", "shot_size", "景别"), defaultFraming(idx)),
-		CameraMove:   normalizeCameraMove(anyStr(m, "camera_move", "camera", "motion", "运镜"), idx),
-		DurationSec:  dur,
-		VisualPrompt: prompt,
-		Mood:         anyStr(m, "mood", "emotion", "atmosphere", "情绪"),
-		Speaker:      anyStr(m, "speaker", "character", "role", "角色"),
-		SpeakerID:    anyStr(m, "speaker_id", "speakerId"),
-		VoiceGender:  anyStr(m, "voice_gender", "gender"),
-		Emotion:      anyStr(m, "emotion", "tone", "情绪标注"),
-		Dialogue:     dialogue,
-		Subtitle:     anyStr(m, "subtitle", "caption"),
-		SFXCues:      anyStrSlice(m, "sfx_cues", "sfxCues", "sfx"),
-		Transition:   firstNonEmptyStr(anyStr(m, "transition", "转场"), "fade"),
+		ID:             firstNonEmptyStr(anyStr(m, "id", "shot_id"), fmt.Sprintf("shot_%02d", idx)),
+		Index:          idx,
+		Title:          title,
+		Scene:          anyStr(m, "scene", "location", "setting"),
+		SceneID:        anyStr(m, "scene_id", "sceneId"),
+		SceneGroup:     anyStr(m, "scene_group", "sceneGroup", "group"),
+		ContinuityMode: contMode,
+		CharacterIDs:   anyStrSlice(m, "character_ids", "characterIds", "characters"),
+		WardrobeState:  anyStr(m, "wardrobe_state", "wardrobeState", "costume_state", "道具状态"),
+		LightingAnchor: anyStr(m, "lighting_anchor", "lightingAnchor", "lighting", "光影锚点"),
+		Framing:        firstNonEmptyStr(anyStr(m, "framing", "shot_size", "景别"), defaultFraming(idx)),
+		CameraMove:     normalizeCameraMove(anyStr(m, "camera_move", "camera", "motion", "运镜"), idx),
+		DurationSec:    dur,
+		VisualPrompt:   prompt,
+		EndFramePrompt: anyStr(m, "end_frame_prompt", "endFramePrompt", "tail_prompt", "尾帧画面"),
+		Mood:           anyStr(m, "mood", "emotion", "atmosphere", "情绪"),
+		Speaker:        anyStr(m, "speaker", "character", "role", "角色"),
+		SpeakerID:      anyStr(m, "speaker_id", "speakerId"),
+		VoiceGender:    anyStr(m, "voice_gender", "gender"),
+		Emotion:        anyStr(m, "emotion", "tone", "情绪标注"),
+		Dialogue:       dialogue,
+		Subtitle:       anyStr(m, "subtitle", "caption"),
+		SFXCues:        anyStrSlice(m, "sfx_cues", "sfxCues", "sfx"),
+		Transition:     trans,
 	}
 }
 
@@ -482,9 +510,10 @@ func normalizeStoryboard(sb *DramaStoryboard, brief, bibleText, scriptText strin
 			sh.Framing = defaultFraming(i + 1)
 		}
 		sh.CameraMove = normalizeCameraMove(sh.CameraMove, i+1)
-		if sh.DurationSec <= 0.5 || sh.DurationSec > 15 {
-			sh.DurationSec = 4.0
+		if sh.DurationSec <= 0.5 || sh.DurationSec > 120 {
+			sh.DurationSec = 6.0
 		}
+		sh.ContinuityMode = normalizeContinuityMode(sh.ContinuityMode)
 		if sh.Mood == "" {
 			sh.Mood = sb.Mood
 		}
@@ -504,12 +533,412 @@ func normalizeStoryboard(sb *DramaStoryboard, brief, bibleText, scriptText strin
 			sh.VisualPrompt = fmt.Sprintf("9:16 cinematic vertical drama frame, %s, %s, %s", sh.Framing, sh.Title, sh.Dialogue)
 		}
 		if sh.Transition == "" {
-			sh.Transition = "fade"
+			if sh.ContinuityMode == "chain_tail" {
+				sh.Transition = "cut"
+			} else {
+				sh.Transition = "fade"
+			}
 		}
 	}
+	assignSceneGroupsAndContinuity(sb)
 	if sb.HookLine == "" && len(sb.Shots) > 0 {
 		sb.HookLine = sb.Shots[0].Dialogue
 	}
+}
+
+var (
+	reMinSecCN   = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(?:分|分钟|min|m)\s*(?:(\d+(?:\.\d+)?)\s*(?:秒|sec|s)?)?`)
+	reColonClock = regexp.MustCompile(`^(\d+)\s*[:：]\s*(\d+(?:\.\d+)?)$`)
+	reNumFloat   = regexp.MustCompile(`\d+(?:\.\d+)?`)
+)
+
+// ParseDurationSeconds parses human-friendly episode duration specs like "2m", "2.5m", "3m",
+// "2分30秒", "2:30", "150s", or "180" into seconds (bounded within 15..600s).
+func ParseDurationSeconds(raw string, defSec float64) float64 {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if s == "" {
+		return defSec
+	}
+	if m := reColonClock.FindStringSubmatch(s); len(m) == 3 {
+		mins, _ := strconv.ParseFloat(m[1], 64)
+		secs, _ := strconv.ParseFloat(m[2], 64)
+		total := mins*60 + secs
+		return clampDuration(total, 15, 600, defSec)
+	}
+	if m := reMinSecCN.FindStringSubmatch(s); len(m) >= 2 {
+		mins, _ := strconv.ParseFloat(m[1], 64)
+		secs := 0.0
+		if len(m) >= 3 && m[2] != "" {
+			secs, _ = strconv.ParseFloat(m[2], 64)
+		}
+		total := mins*60 + secs
+		return clampDuration(total, 15, 600, defSec)
+	}
+	if numStr := reNumFloat.FindString(s); numStr != "" {
+		val, err := strconv.ParseFloat(numStr, 64)
+		if err == nil && val > 0 {
+			// Bare numbers <= 10 like "2" or "3" with no unit might be ambiguous; treat explicit <=10 only if "m"/"分" matched above.
+			return clampDuration(val, 15, 600, defSec)
+		}
+	}
+	return defSec
+}
+
+// ParseClipDurationRange parses a per-clip duration window such as "5-10s", "4~8", or "8s"
+// and strictly clamps it to [1.0, 15.0] seconds to match AI video model clip limits.
+func ParseClipDurationRange(raw string, defMin, defMax float64) (minSec, maxSec float64) {
+	if defMin < 1 {
+		defMin = 5
+	}
+	if defMax < defMin || defMax > 15 {
+		defMax = 10
+	}
+	nums := reNumFloat.FindAllString(strings.TrimSpace(raw), 2)
+	if len(nums) == 0 {
+		return defMin, defMax
+	}
+	a, _ := strconv.ParseFloat(nums[0], 64)
+	b := a
+	if len(nums) >= 2 {
+		b, _ = strconv.ParseFloat(nums[1], 64)
+	} else {
+		// Single value like "8s" -> +/-2s flexible window clamped to 1..15s
+		a = math.Max(1.0, b-2.0)
+		b = math.Min(15.0, b+2.0)
+	}
+	if a > b {
+		a, b = b, a
+	}
+	a = math.Max(1.0, math.Min(15.0, a))
+	b = math.Max(a, math.Min(15.0, b))
+	return math.Round(a*10) / 10, math.Round(b*10) / 10
+}
+
+func clampDuration(v, lo, hi, def float64) float64 {
+	if v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return def
+	}
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return math.Round(v*10) / 10
+}
+
+func normalizeContinuityMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "chain_tail", "tail_chain", "tail", "continuous", "continue", "连贯", "尾帧接续":
+		return "chain_tail"
+	case "cut_same_scene", "same_scene", "shot_reverse", "同场切镜":
+		return "cut_same_scene"
+	case "scene_switch", "new_scene", "switch", "切场":
+		return "scene_switch"
+	default:
+		return ""
+	}
+}
+
+func assignSceneGroupsAndContinuity(sb *DramaStoryboard) {
+	if sb == nil || len(sb.Shots) == 0 {
+		return
+	}
+	groupNum := 0
+	prevSceneKey := ""
+	prevGroup := ""
+	for i := range sb.Shots {
+		sh := &sb.Shots[i]
+		sceneKey := strings.ToLower(strings.TrimSpace(firstNonEmptyStr(sh.SceneID, sh.Scene)))
+		explicitGroup := strings.TrimSpace(sh.SceneGroup)
+		if explicitGroup != "" {
+			if i == 0 || explicitGroup != prevGroup {
+				if sh.ContinuityMode == "" {
+					sh.ContinuityMode = "scene_switch"
+				}
+			} else if sh.ContinuityMode == "" {
+				sh.ContinuityMode = "chain_tail"
+			}
+			prevGroup = explicitGroup
+			prevSceneKey = sceneKey
+			continue
+		}
+
+		sameAsPrev := false
+		if i > 0 {
+			if sceneKey != "" && sceneKey == prevSceneKey && sh.ContinuityMode != "scene_switch" {
+				sameAsPrev = true
+			} else if sceneKey == "" && prevSceneKey == "" && sh.ContinuityMode == "chain_tail" {
+				sameAsPrev = true
+			} else if sceneKey == "" && prevSceneKey == "" && i%2 == 1 && sh.ContinuityMode != "scene_switch" {
+				// Group pairs of unlabeled fallback shots into continuous 2-shot beats
+				sameAsPrev = true
+			}
+		}
+
+		if !sameAsPrev || prevGroup == "" {
+			groupNum++
+			sh.SceneGroup = fmt.Sprintf("sg_%02d", groupNum)
+			if sh.ContinuityMode == "" {
+				sh.ContinuityMode = "scene_switch"
+			}
+		} else {
+			sh.SceneGroup = prevGroup
+			if sh.ContinuityMode == "" {
+				sh.ContinuityMode = "chain_tail"
+			}
+		}
+		if sh.ContinuityMode == "chain_tail" && (sh.Transition == "" || sh.Transition == "fade") {
+			sh.Transition = "cut"
+		}
+		prevGroup = sh.SceneGroup
+		prevSceneKey = sceneKey
+	}
+}
+
+// ReconcileStoryboardDurations enforces single-clip duration constraints (1..15s) by splitting
+// oversized shots into sequential chain_tail sub-clips, and reconciles total planned duration
+// to match targetSec (e.g. 120s / 150s / 180s) for seamless multi-segment long-video assembly.
+func ReconcileStoryboardDurations(sb *DramaStoryboard, targetSec, clipMin, clipMax float64, strategy string) {
+	if sb == nil || len(sb.Shots) == 0 {
+		return
+	}
+	if clipMin < 1.0 {
+		clipMin = 5.0
+	}
+	if clipMax <= 0 || clipMax > 15.0 {
+		clipMax = 10.0
+	}
+	if clipMin > clipMax {
+		clipMin = math.Max(1.0, clipMax-2.0)
+	}
+	if strategy == "" {
+		strategy = "tail_chain"
+	}
+	sb.ClipMinSec = clipMin
+	sb.ClipMaxSec = clipMax
+	sb.ContinuityStrategy = strategy
+	if targetSec > 0 {
+		sb.TargetDurationSec = targetSec
+	}
+
+	assignSceneGroupsAndContinuity(sb)
+
+	// 1. Split any shot exceeding clipMax (e.g., >10s or >15s) into sequential chain_tail clips
+	idealChunk := math.Round(((clipMin+clipMax)/2.0)*10) / 10
+	if idealChunk < clipMin {
+		idealChunk = clipMin
+	}
+	expanded := make([]ShotSpec, 0, len(sb.Shots)+8)
+	for _, sh := range sb.Shots {
+		if sh.DurationSec <= 0.5 {
+			sh.DurationSec = idealChunk
+		}
+		if sh.DurationSec <= clipMax+0.05 {
+			if sh.DurationSec > clipMax {
+				sh.DurationSec = clipMax
+			}
+			expanded = append(expanded, sh)
+			continue
+		}
+		parts := int(math.Ceil(sh.DurationSec / clipMax))
+		if parts < 2 {
+			parts = 2
+		}
+		if parts > 8 {
+			parts = 8
+		}
+		perDur := math.Round((sh.DurationSec/float64(parts))*10) / 10
+		if perDur < clipMin {
+			perDur = clipMin
+		}
+		if perDur > clipMax {
+			perDur = clipMax
+		}
+		lines := splitDialogueEvenly(sh.Dialogue, parts)
+		for p := 0; p < parts; p++ {
+			sub := sh
+			sub.ID = fmt.Sprintf("%s_p%d", sh.ID, p+1)
+			sub.DurationSec = perDur
+			if parts > 1 {
+				sub.Title = fmt.Sprintf("%s (%d/%d)", sh.Title, p+1, parts)
+			}
+			if p < len(lines) && strings.TrimSpace(lines[p]) != "" {
+				sub.Dialogue = lines[p]
+				sub.Subtitle = lines[p]
+			} else if p > 0 {
+				sub.Dialogue = ""
+				sub.Subtitle = ""
+			}
+			if p > 0 {
+				sub.ContinuityMode = "chain_tail"
+				sub.Transition = "cut"
+				if sub.EndFramePrompt != "" && p == parts-1 {
+					sub.VisualPrompt = strings.TrimSpace(sub.VisualPrompt + "; " + sub.EndFramePrompt)
+				} else {
+					sub.VisualPrompt = strings.TrimSpace(sub.VisualPrompt + fmt.Sprintf(", seamless continuation beat %d/%d from previous frame, identical character face, costume and lighting", p+1, parts))
+				}
+			}
+			expanded = append(expanded, sub)
+		}
+	}
+	sb.Shots = expanded
+
+	// 2. Reconcile total planned duration against targetSec (when specified)
+	if targetSec > 0 {
+		sumDur := func() float64 {
+			t := 0.0
+			for _, s := range sb.Shots {
+				t += s.DurationSec
+			}
+			return t
+		}
+
+		cur := sumDur()
+		// 2a. If under budget, first stretch existing shots smoothly within clipMax
+		if cur < targetSec*0.92 && cur > 0 {
+			ratio := targetSec / cur
+			for i := range sb.Shots {
+				nd := math.Round(sb.Shots[i].DurationSec*ratio*10) / 10
+				if nd > clipMax {
+					nd = clipMax
+				}
+				if nd < clipMin {
+					nd = clipMin
+				}
+				sb.Shots[i].DurationSec = nd
+			}
+			cur = sumDur()
+		}
+
+		// 2b. If still under 90% of targetSec (e.g. 6-8 shots for a 2m/3m episode), insert continuous
+		// chain_tail action/reaction/detail beats evenly across existing shots so total duration matches!
+		const maxShots = 60
+		if cur < targetSec*0.90 && len(sb.Shots) > 0 && len(sb.Shots) < maxShots {
+			deficit := targetSec - cur
+			addCount := int(math.Ceil(deficit / idealChunk))
+			if len(sb.Shots)+addCount > maxShots {
+				addCount = maxShots - len(sb.Shots)
+			}
+			if addCount > 0 {
+				orig := sb.Shots
+				perShotAdd := make([]int, len(orig))
+				for k := 0; k < addCount; k++ {
+					// Distribute evenly across interior/dramatic shots
+					slot := (k * len(orig)) / addCount
+					perShotAdd[slot]++
+				}
+				beatFramings := []string{"特写", "反打近景", "动作跟随", "环境情绪空镜"}
+				beatMoves := []string{"zoom_in", "pan_right", "pan_left", "zoom_out"}
+				rebuilt := make([]ShotSpec, 0, len(orig)+addCount)
+				for idx, base := range orig {
+					rebuilt = append(rebuilt, base)
+					for b := 0; b < perShotAdd[idx]; b++ {
+						rem := targetSec - cur
+						if rem < clipMin*0.6 {
+							break
+						}
+						segDur := idealChunk
+						if rem < segDur {
+							segDur = math.Max(clipMin, math.Min(clipMax, math.Round(rem*10)/10))
+						}
+						ext := base
+						ext.ID = fmt.Sprintf("%s_cont%d", base.ID, b+1)
+						ext.Title = fmt.Sprintf("%s · 连贯延展 %d", base.Title, b+1)
+						ext.ContinuityMode = "chain_tail"
+						ext.Transition = "cut"
+						ext.DurationSec = segDur
+						ext.Framing = beatFramings[(idx+b)%len(beatFramings)]
+						ext.CameraMove = beatMoves[(idx+b)%len(beatMoves)]
+						ext.Dialogue = ""
+						ext.Subtitle = ""
+						ext.VisualPrompt = strings.TrimSpace(fmt.Sprintf(
+							"%s, continuous reaction & motion beat (%s) seamlessly continuing from the exact previous frame, preserve identical character face, hair, costume and lighting",
+							base.VisualPrompt, ext.Framing))
+						rebuilt = append(rebuilt, ext)
+						cur += segDur
+					}
+				}
+				sb.Shots = rebuilt
+			}
+		}
+
+		// 2c. If significantly over targetSec (>112%), trim durations proportionally within [clipMin, clipMax]
+		cur = sumDur()
+		if cur > targetSec*1.12 && cur > 0 {
+			ratio := targetSec / cur
+			for i := range sb.Shots {
+				nd := math.Round(sb.Shots[i].DurationSec*ratio*10) / 10
+				if nd < clipMin {
+					nd = clipMin
+				}
+				if nd > clipMax {
+					nd = clipMax
+				}
+				sb.Shots[i].DurationSec = nd
+			}
+		}
+	}
+
+	// 3. Re-index timeline sequentially
+	cursor := 0.0
+	for i := range sb.Shots {
+		sb.Shots[i].Index = i + 1
+		if sb.Shots[i].DurationSec < 1.0 {
+			sb.Shots[i].DurationSec = math.Max(1.0, clipMin)
+		}
+		if sb.Shots[i].DurationSec > 15.0 {
+			sb.Shots[i].DurationSec = 15.0
+		}
+		sb.Shots[i].StartTimeSec = math.Round(cursor*100) / 100
+		cursor += sb.Shots[i].DurationSec
+		sb.Shots[i].EndTimeSec = math.Round(cursor*100) / 100
+	}
+	sb.PlannedDurationSec = math.Round(cursor*10) / 10
+}
+
+func splitDialogueEvenly(text string, parts int) []string {
+	text = strings.TrimSpace(text)
+	if text == "" || parts <= 1 {
+		return []string{text}
+	}
+	// Split along Chinese/English sentence punctuation first
+	var clauses []string
+	var cur strings.Builder
+	for _, r := range text {
+		cur.WriteRune(r)
+		if r == '。' || r == '！' || r == '？' || r == '，' || r == '；' || r == '.' || r == '!' || r == '?' || r == ',' {
+			if s := strings.TrimSpace(cur.String()); s != "" {
+				clauses = append(clauses, s)
+			}
+			cur.Reset()
+		}
+	}
+	if s := strings.TrimSpace(cur.String()); s != "" {
+		clauses = append(clauses, s)
+	}
+	if len(clauses) >= parts {
+		out := make([]string, parts)
+		for i, cl := range clauses {
+			bucket := (i * parts) / len(clauses)
+			out[bucket] += cl
+		}
+		return out
+	}
+	// Otherwise split by runes cleanly
+	runes := []rune(text)
+	if len(runes) < parts*2 {
+		out := make([]string, parts)
+		out[0] = text
+		return out
+	}
+	out := make([]string, parts)
+	for i := 0; i < parts; i++ {
+		start := (i * len(runes)) / parts
+		end := ((i + 1) * len(runes)) / parts
+		out[i] = strings.TrimSpace(string(runes[start:end]))
+	}
+	return out
 }
 
 func extractDramaTitle(bibleText, scriptText, storyboardText, brief string) string {

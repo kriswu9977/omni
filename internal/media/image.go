@@ -102,76 +102,112 @@ func GenerateKeyframesWithCast(
 
 	aiCount := 0
 	if imgCfg.IsConfigured() {
+		// Group contiguous shots by SceneGroup: run different scene groups concurrently while
+		// executing shots within the same SceneGroup sequentially so each shot can inherit the
+		// previous same-scene keyframe as a lighting/composition/axis continuity reference.
+		groups := groupShotIndicesByScene(sb.Shots)
 		var (
 			wg  sync.WaitGroup
 			mu  sync.Mutex
 			sem = make(chan struct{}, 3)
 		)
-		for i := range sb.Shots {
-			idx := i
-			sh := sb.Shots[idx]
-			// Collect character & scene reference images + appearance consistency anchors
-			var refImages []string
-			var anchorNotes []string
-			if cast != nil {
-				for _, cid := range sh.CharacterIDs {
-					if ch := cast.FindCharacter(cid); ch != nil {
-						if ch.SelectedRefPath != "" {
-							refImages = append(refImages, ch.SelectedRefPath)
-						}
-						if ch.AppearancePrompt != "" {
-							anchorNotes = append(anchorNotes, fmt.Sprintf("[%s: %s]", ch.Name, ch.AppearancePrompt))
-						}
-					}
-				}
-				if len(refImages) == 0 && sh.Speaker != "" && sh.Speaker != "旁白" {
-					if ch := cast.FindCharacter(firstNonEmptyStr(sh.SpeakerID, sh.Speaker)); ch != nil {
-						if ch.SelectedRefPath != "" {
-							refImages = append(refImages, ch.SelectedRefPath)
-						}
-						if ch.AppearancePrompt != "" {
-							anchorNotes = append(anchorNotes, fmt.Sprintf("[%s: %s]", ch.Name, ch.AppearancePrompt))
-						}
-					}
-				}
-				if sh.SceneID != "" {
-					if sc := cast.FindScene(sh.SceneID); sc != nil && sc.RefImagePath != "" {
-						refImages = append(refImages, sc.RefImagePath)
-					}
-				}
-			}
-			fullPrompt := fmt.Sprintf("Vertical 9:16 cinematic film still for Chinese short drama, photorealistic lighting, shallow depth of field, preserve exact character faces and wardrobe from reference images, NO text or watermarks. %s", sh.VisualPrompt)
-			if len(anchorNotes) > 0 {
-				fullPrompt += " Character anchors: " + strings.Join(anchorNotes, " ")
-			}
-			h := computeShotPromptHash(fullPrompt, refImages)
-			if fi, serr := os.Stat(sh.KeyframePath); serr == nil && fi.Size() > 1024 && sh.PromptHash == h && !rerollShotIDs[sh.ID] && !sh.NeedsReroll {
-				continue
-			}
-			sb.Shots[idx].PromptHash = h
-
+		for _, grp := range groups {
+			indices := grp
 			wg.Add(1)
 			sem <- struct{}{}
-			go func(shot ShotSpec, prompt string, refs []string) {
+			go func() {
 				defer func() {
 					<-sem
 					wg.Done()
 				}()
-				var pngBytes []byte
-				var err error
-				if imgCfg.Kind == "gemini" {
-					pngBytes, err = callGeminiImageWithRefs(ctx, imgCfg, prompt, refs)
-				} else {
-					pngBytes, err = callOpenAIImageAPI(ctx, imgCfg, prompt)
-				}
-				if err == nil && len(pngBytes) > 1024 {
-					if werr := os.WriteFile(shot.KeyframePath, pngBytes, 0o644); werr == nil {
-						mu.Lock()
-						aiCount++
-						mu.Unlock()
+				prevGroupKeyframe := ""
+				for pos, idx := range indices {
+					sh := sb.Shots[idx]
+					var refImages []string
+					var anchorNotes []string
+					var negNotes []string
+					seenRef := map[string]bool{}
+					addRef := func(p string) {
+						p = strings.TrimSpace(p)
+						if p == "" || seenRef[p] {
+							return
+						}
+						if fi, err := os.Stat(p); err == nil && fi.Size() > 512 {
+							seenRef[p] = true
+							refImages = append(refImages, p)
+						}
+					}
+
+					if cast != nil {
+						for _, cid := range sh.CharacterIDs {
+							if ch := cast.FindCharacter(cid); ch != nil {
+								addRef(ch.SelectedRefPath)
+								anchorNotes = append(anchorNotes, ch.AnchorSummary())
+								if strings.TrimSpace(ch.NegativePrompt) != "" {
+									negNotes = append(negNotes, strings.TrimSpace(ch.NegativePrompt))
+								}
+							}
+						}
+						if len(refImages) == 0 && sh.Speaker != "" && sh.Speaker != "旁白" {
+							if ch := cast.FindCharacter(firstNonEmptyStr(sh.SpeakerID, sh.Speaker)); ch != nil {
+								addRef(ch.SelectedRefPath)
+								anchorNotes = append(anchorNotes, ch.AnchorSummary())
+								if strings.TrimSpace(ch.NegativePrompt) != "" {
+									negNotes = append(negNotes, strings.TrimSpace(ch.NegativePrompt))
+								}
+							}
+						}
+						if sh.SceneID != "" {
+							if sc := cast.FindScene(sh.SceneID); sc != nil {
+								addRef(sc.RefImagePath)
+							}
+						}
+					}
+					// Attach previous same-scene keyframe for visual continuity (lighting, palette, spatial axis)
+					if pos > 0 && prevGroupKeyframe != "" && sh.ContinuityMode != "scene_switch" {
+						addRef(prevGroupKeyframe)
+					}
+
+					fullPrompt := fmt.Sprintf("Vertical 9:16 cinematic film still for Chinese short drama, photorealistic lighting, shallow depth of field, strictly preserve exact character faces, hair, costume and environment continuity from reference images, NO text or watermarks. %s", sh.VisualPrompt)
+					if len(anchorNotes) > 0 {
+						fullPrompt += " Character anchors: " + strings.Join(anchorNotes, " ")
+					}
+					if strings.TrimSpace(sh.WardrobeState) != "" {
+						fullPrompt += " Wardrobe & prop state: " + strings.TrimSpace(sh.WardrobeState) + "."
+					}
+					if strings.TrimSpace(sh.LightingAnchor) != "" {
+						fullPrompt += " Lighting continuity: " + strings.TrimSpace(sh.LightingAnchor) + "."
+					}
+					if len(negNotes) > 0 {
+						fullPrompt += " Strictly avoid: " + strings.Join(negNotes, "; ")
+					}
+
+					h := computeShotPromptHash(fullPrompt, refImages)
+					if fi, serr := os.Stat(sh.KeyframePath); serr == nil && fi.Size() > 1024 && sh.PromptHash == h && !rerollShotIDs[sh.ID] && !sh.NeedsReroll {
+						prevGroupKeyframe = sh.KeyframePath
+						continue
+					}
+					mu.Lock()
+					sb.Shots[idx].PromptHash = h
+					mu.Unlock()
+
+					var pngBytes []byte
+					var err error
+					if imgCfg.Kind == "gemini" {
+						pngBytes, err = callGeminiImageWithRefs(ctx, imgCfg, fullPrompt, refImages)
+					} else {
+						pngBytes, err = callOpenAIImageAPI(ctx, imgCfg, fullPrompt)
+					}
+					if err == nil && len(pngBytes) > 1024 {
+						if werr := os.WriteFile(sh.KeyframePath, pngBytes, 0o644); werr == nil {
+							mu.Lock()
+							aiCount++
+							mu.Unlock()
+							prevGroupKeyframe = sh.KeyframePath
+						}
 					}
 				}
-			}(sh, fullPrompt, refImages)
+			}()
 		}
 		wg.Wait()
 	}

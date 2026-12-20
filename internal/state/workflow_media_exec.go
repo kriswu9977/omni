@@ -304,8 +304,6 @@ func (s *AppState) ResumeWorkflowFromCheckpoint(wf *workflow.Workflow, checkpoin
 	return s.RunWorkflowWithOptions(wf, WorkflowRunOptions{
 		ProjectID:        s.ProjectID,
 		WorkspaceID:      s.Win.Workspace,
-		ProviderID:       s.ActiveProv,
-		Model:            s.ActiveModel,
 		ResumeFrom:       cp,
 		InteractiveHuman: s.RunOnUI != nil,
 		TriggerSource:    "canvas",
@@ -720,6 +718,8 @@ func (s *AppState) executeWorkflowVideoGenTool(
 	clips := make([]string, 0, len(results))
 	engines := map[string]bool{}
 	var videoCost float64
+	tailChainedCnt := 0
+	actualTotalDur := 0.0
 	for _, r := range results {
 		if r.ClipPath != "" {
 			clips = append(clips, r.ClipPath)
@@ -727,6 +727,10 @@ func (s *AppState) executeWorkflowVideoGenTool(
 		if r.EngineLabel != "" {
 			engines[r.EngineLabel] = true
 		}
+		if r.TailChained {
+			tailChainedCnt++
+		}
+		actualTotalDur += r.ActualDurSec
 		videoCost += r.CostUSD
 	}
 	engNames := make([]string, 0, len(engines))
@@ -737,23 +741,42 @@ func (s *AppState) executeWorkflowVideoGenTool(
 	if engineLabel == "" {
 		engineLabel = "motion-track"
 	}
+	plannedDur := 0.0
+	targetDur := pipe.TargetDurationSec
+	if pipe.Storyboard != nil {
+		plannedDur = pipe.Storyboard.PlannedDurationSec
+		if targetDur <= 0 {
+			targetDur = pipe.Storyboard.TargetDurationSec
+		}
+	}
 	fields = map[string]any{
-		"ok":       true,
-		"exitCode": 0,
-		"engine":   engineLabel,
-		"mode":     videoMode,
-		"clips":    clips,
-		"count":    len(results),
+		"ok":                   true,
+		"exitCode":             0,
+		"engine":               engineLabel,
+		"mode":                 videoMode,
+		"clips":                clips,
+		"count":                len(results),
+		"tail_chained_count":   tailChainedCnt,
+		"planned_duration_sec": plannedDur,
+		"actual_duration_sec":  actualTotalDur,
+		"target_duration_sec":  targetDur,
 	}
 	if len(clips) > 0 {
 		fields["video_path"] = clips[0]
 	}
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("### 分镜图生视频 (%s) 完成（共 %d 个镜头 · 引擎：%s）\n", strings.ToUpper(videoMode), len(results), engineLabel))
-	for _, r := range results {
-		sb.WriteString(fmt.Sprintf("- `%s`: %s (%s)\n", r.ShotID, displayRelOrAbs(env.workDir, firstNonEmpty(r.ClipPath, "(关键帧动效轨迹)")), r.EngineLabel))
+	sb.WriteString(fmt.Sprintf("### 连贯分段视频 (%s) 完成（共 %d 段 · 尾帧链式接续 %d 段 · 引擎：%s）\n", strings.ToUpper(videoMode), len(results), tailChainedCnt, engineLabel))
+	if targetDur > 0 || plannedDur > 0 {
+		sb.WriteString(fmt.Sprintf("- ⏱️ **时长预算**：目标 %.0fs · 规划 %.1fs · 片段实测累计 %.1fs\n", targetDur, plannedDur, actualTotalDur))
 	}
-	return fields, sb.String(), fmt.Sprintf("已完成 %d 镜头 %s 动态视频 (%s)", len(results), strings.ToUpper(videoMode), engineLabel), videoCost, nil
+	for _, r := range results {
+		chainTag := ""
+		if r.TailChained {
+			chainTag = " [尾帧链式接续 FLF2V]"
+		}
+		sb.WriteString(fmt.Sprintf("- `%s`: %s (%s%s)\n", r.ShotID, displayRelOrAbs(env.workDir, firstNonEmpty(r.ClipPath, "(关键帧动效轨迹)")), r.EngineLabel, chainTag))
+	}
+	return fields, sb.String(), fmt.Sprintf("已完成 %d 段 %s 视频（尾帧接续 %d 段 · 累计 %.1fs）", len(results), strings.ToUpper(videoMode), tailChainedCnt, firstNonEmptyFloat(actualTotalDur, plannedDur)), videoCost, nil
 }
 
 // executeWorkflowTTSAudioTool handles explicit ToolConfig{Kind:"tts_audio"} nodes:
@@ -886,19 +909,32 @@ func (s *AppState) executeWorkflowVideoEditTool(
 	}
 	env.setFinalMedia(videoPath, cRes.Cover, metaStr, title, draftDir)
 
+	targetDur := pipe.TargetDurationSec
+	plannedDur := 0.0
+	if pipe.Storyboard != nil {
+		plannedDur = pipe.Storyboard.PlannedDurationSec
+		if targetDur <= 0 {
+			targetDur = pipe.Storyboard.TargetDurationSec
+		}
+	}
 	fields = map[string]any{
-		"ok":                 true,
-		"exitCode":           0,
-		"video_path":         videoPath,
-		"cover_path":         cRes.Cover,
-		"jianying_draft_dir": draftDir,
-		"duration_sec":       cRes.Duration,
-		"shots":              cRes.Shots,
-		"edit_op":            op,
-		"engine":             firstNonEmpty(tc.EditEngine, "auto"),
+		"ok":                   true,
+		"exitCode":             0,
+		"video_path":           videoPath,
+		"cover_path":           cRes.Cover,
+		"jianying_draft_dir":   draftDir,
+		"duration_sec":         cRes.Duration,
+		"target_duration_sec":  targetDur,
+		"planned_duration_sec": plannedDur,
+		"shots":                cRes.Shots,
+		"edit_op":              op,
+		"engine":               firstNonEmpty(tc.EditEngine, "auto"),
 	}
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("### 视频自动剪辑与导出完成（操作：`%s` · 引擎：`%s`）\n", op, firstNonEmpty(tc.EditEngine, "auto")))
+	sb.WriteString(fmt.Sprintf("### 长视频无漂移拼接与导出完成（操作：`%s` · 引擎：`%s`）\n", op, firstNonEmpty(tc.EditEngine, "auto")))
+	if targetDur > 0 {
+		sb.WriteString(fmt.Sprintf("- ⏱️ **成片时长校验**：目标 %.0fs · 规划 %.1fs · 实测成片 %.1fs（共 %d 个片段拼接）\n", targetDur, plannedDur, firstNonEmptyFloat(cRes.Duration, plannedDur), cRes.Shots))
+	}
 	if videoPath != "" {
 		sb.WriteString(fmt.Sprintf("- 🎬 **成片 MP4**：`%s`（%s）\n", displayRelOrAbs(env.workDir, videoPath), metaStr))
 	} else {
@@ -1271,6 +1307,15 @@ func toStringSliceAny(v any) []string {
 		return out
 	}
 	return nil
+}
+
+func firstNonEmptyFloat(vals ...float64) float64 {
+	for _, v := range vals {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
 }
 
 func nonEmptySlice(s string) []string {

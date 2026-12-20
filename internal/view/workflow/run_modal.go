@@ -193,8 +193,6 @@ func renderRunModal(c *ui.Context, p theme.Palette, s *state.AppState, wf *workf
 						_ = s.RunWorkflowWithOptions(wf, state.WorkflowRunOptions{
 							ProjectID:        s.ProjectID,
 							WorkspaceID:      s.Win.Workspace,
-							ProviderID:       s.ActiveProv,
-							Model:            s.ActiveModel,
 							InitialInputs:    typedInputs,
 							InteractiveHuman: s.RunOnUI != nil,
 							TriggerSource:    "canvas",
